@@ -1,0 +1,21 @@
+[package]
+name = "tb-inbound"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+tb-config.workspace = true
+tb-dns.workspace = true
+tb-outbound.workspace = true
+tb-procmap.workspace = true
+tb-router.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

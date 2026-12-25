@@ -1,0 +1,32 @@
+[package]
+name = "traffic-box"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tb-api.workspace = true
+tb-config.workspace = true
+tb-dns.workspace = true
+tb-inbound.workspace = true
+tb-outbound.workspace = true
+tb-procmap.workspace = true
+tb-router.workspace = true
+tb-srs.workspace = true
+tb-tun.workspace = true
+tb-utls.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+hex.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
+uuid.workspace = true
