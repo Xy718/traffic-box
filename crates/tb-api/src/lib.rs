@@ -25,7 +25,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
 
-pub const TRAFFIC_BOX_VERSION: &str = "1.0.0";
+pub const TRAFFIC_BOX_VERSION: &str = "1.0.1";
 
 #[derive(Clone)]
 pub struct ClashApiState {
@@ -606,6 +606,20 @@ pub struct RssSample {
 pub fn current_process_rss_bytes() -> u64 {
     #[cfg(target_os = "macos")]
     unsafe {
+        // Query XNU `proc_pid_rusage(getpid(), RUSAGE_INFO_V2, ...)` -> `ri_phys_footprint` (offset 72 in 160-byte v2 struct),
+        // which matches macOS Activity Monitor's "Memory" column and excludes shared dyld system cache pages.
+        const RUSAGE_INFO_V2: i32 = 2;
+        extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u8) -> i32;
+        }
+        let mut rbuf = [0u8; 256];
+        if proc_pid_rusage(libc::getpid(), RUSAGE_INFO_V2, rbuf.as_mut_ptr()) == 0 {
+            let footprint = u64::from_ne_bytes(rbuf[72..80].try_into().unwrap());
+            if footprint > 0 {
+                return footprint;
+            }
+        }
+
         const MACH_TASK_BASIC_INFO: u32 = 20;
         #[repr(C)]
         struct MachTaskBasicInfo {

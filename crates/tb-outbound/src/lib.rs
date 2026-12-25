@@ -218,9 +218,42 @@ pub struct SelectorGroup {
     pub interrupt_exist_connections: bool,
     pub tolerance_ms: u32,
     pub interval: Duration,
+    pub idle_timeout: Duration,
+    last_used_epoch_secs: AtomicU64,
+    wake_probe: tokio::sync::Notify,
     /// If true (e.g. primary-sticky residential HA group), always prefers `candidates[0]`
     /// when healthy and fails over across `candidates[1..]` on dial error with strict zero-leakage!
     pub primary_sticky: bool,
+}
+
+impl SelectorGroup {
+    pub fn touch_usage(&self) {
+        if self.kind != "URLTest" || self.candidates.len() <= 1 {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1)
+            .max(1);
+        let prev = self.last_used_epoch_secs.swap(now, Ordering::Relaxed);
+        let idle_secs = self.idle_timeout.as_secs().max(60);
+        if prev == 0 || now.saturating_sub(prev) > idle_secs {
+            self.wake_probe.notify_one();
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        let last = self.last_used_epoch_secs.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1);
+        now.saturating_sub(last) <= self.idle_timeout.as_secs().max(60)
+    }
 }
 
 struct QuarantineRecord {
@@ -281,6 +314,7 @@ impl OutboundManager {
                         .or_else(|| ob_norm.outbounds.first().cloned())
                         .unwrap_or_default();
                     let interval = parse_duration_str(ob_norm.interval.as_deref(), 180);
+                    let idle_timeout = parse_duration_str(ob_norm.idle_timeout.as_deref(), 1800);
                     let primary_sticky = !is_urltest && tag.starts_with("out-ser-");
                     selectors.insert(
                         tag.clone(),
@@ -296,6 +330,9 @@ impl OutboundManager {
                             interrupt_exist_connections: ob_norm.interrupt_exist_connections,
                             tolerance_ms: ob_norm.tolerance.unwrap_or(50),
                             interval,
+                            idle_timeout,
+                            last_used_epoch_secs: AtomicU64::new(0),
+                            wake_probe: tokio::sync::Notify::new(),
                             primary_sticky,
                         }),
                     );
@@ -377,6 +414,9 @@ impl OutboundManager {
             bail!("target [{target_tag}] is not a member of [{group_tag}]");
         }
         let prev = grp.selected.swap(Arc::new(target_tag.to_string()));
+        if let Some(sub_grp) = self.selectors.get(target_tag) {
+            sub_grp.touch_usage();
+        }
         if *prev != target_tag && grp.interrupt_exist_connections {
             self.tracker.close_matching_chain(group_tag);
         }
@@ -449,6 +489,7 @@ impl OutboundManager {
         let mut cur_tag = outbound_tag.to_string();
 
         while let Some(grp) = self.selectors.get(&cur_tag) {
+            grp.touch_usage();
             visited_groups.push(cur_tag.clone());
             if visited_groups.len() > 16 {
                 bail!("selector loop detected at [{cur_tag}]");
@@ -633,6 +674,7 @@ impl OutboundManager {
             let mut cur = detour_tag.trim().to_string();
             let mut hops = 0usize;
             while let Some(grp) = self.selectors.get(&cur) {
+                grp.touch_usage();
                 cur = grp.selected.load().as_ref().clone();
                 hops += 1;
                 if hops > 12 {
@@ -656,6 +698,7 @@ impl OutboundManager {
         let mut visited = Vec::new();
         let mut cur_tag = outbound_tag.to_string();
         while let Some(grp) = self.selectors.get(&cur_tag) {
+            grp.touch_usage();
             visited.push(cur_tag.clone());
             if visited.len() > 16 {
                 bail!("UDP selector loop at [{cur_tag}]");
@@ -786,17 +829,33 @@ impl OutboundManager {
 
     fn spawn_urltest_probers(self: &Arc<Self>) {
         for grp in self.selectors.values() {
-            if grp.kind != "URLTest" || grp.candidates.is_empty() {
+            if grp.kind != "URLTest" || grp.candidates.len() <= 1 {
                 continue;
+            }
+            let initially_referenced = self.default_outbound == grp.tag
+                || self
+                    .selectors
+                    .values()
+                    .any(|parent| parent.tag != grp.tag && parent.selected.load().as_str() == grp.tag);
+            if initially_referenced {
+                grp.touch_usage();
             }
             let mgr = Arc::clone(self);
             let group = Arc::clone(grp);
             tokio::spawn(async move {
-                // Initial probe after 1.5s startup settle
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if initially_referenced {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
                 loop {
-                    mgr.evaluate_urltest_group(&group).await;
-                    tokio::time::sleep(group.interval).await;
+                    if group.is_active() {
+                        mgr.evaluate_urltest_group(&group).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(group.interval) => {}
+                            _ = group.wake_probe.notified() => {}
+                        }
+                    } else {
+                        group.wake_probe.notified().await;
+                    }
                 }
             });
         }

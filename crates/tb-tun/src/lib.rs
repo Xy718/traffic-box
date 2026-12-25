@@ -1021,6 +1021,13 @@ mod platform {
         }
 
         let mut installed_routes = Vec::new();
+        let peer_host_str = peer_ip.to_string();
+        let added_peer_host = Command::new("/sbin/route")
+            .args(["-n", "add", "-host", &peer_host_str, "-interface", &actual_name])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
         for net in &routes {
             let cidr = net.to_string();
             let ok = Command::new("/sbin/route")
@@ -1030,6 +1037,70 @@ mod platform {
                 .unwrap_or(false);
             if ok {
                 installed_routes.push(cidr);
+            }
+        }
+
+        // When `auto_route` is enabled, temporarily point active physical macOS network services' DNS
+        // to `peer_ip` (e.g. 198.51.100.2 inside utun) so pure-TUN mode (with System Proxy disabled)
+        // hijacks DNS queries even when the router's DHCP DNS is a private LAN IP (192.168.x.1 / 10.x.x.1).
+        let mut saved_dns_services: Vec<(String, Vec<String>)> = Vec::new();
+        if ib.auto_route {
+            if let Ok(list_out) = Command::new("/usr/sbin/networksetup")
+                .arg("-listallnetworkservices")
+                .output()
+            {
+                let text = String::from_utf8_lossy(&list_out.stdout);
+                for raw_svc in text.lines() {
+                    let svc = raw_svc.trim();
+                    if svc.is_empty()
+                        || svc.starts_with('*')
+                        || svc.starts_with("An asterisk")
+                    {
+                        continue;
+                    }
+                    // Only configure active connected services carrying an IPv4 address
+                    let has_v4 = Command::new("/usr/sbin/networksetup")
+                        .args(["-getinfo", svc])
+                        .output()
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout).lines().any(|ln| {
+                                let t = ln.trim();
+                                t.starts_with("IP address:")
+                                    && !t.ends_with("none")
+                                    && t.split(':').nth(1).map(|v| v.trim().contains('.')).unwrap_or(false)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !has_v4 {
+                        continue;
+                    }
+
+                    let prev_servers: Vec<String> = Command::new("/usr/sbin/networksetup")
+                        .args(["-getdnsservers", svc])
+                        .output()
+                        .map(|o| {
+                            let s = String::from_utf8_lossy(&o.stdout);
+                            if s.contains("There aren't any DNS Servers") {
+                                Vec::new()
+                            } else {
+                                s.lines()
+                                    .map(str::trim)
+                                    .filter(|ip| !ip.is_empty() && !ip.starts_with("198.51.100."))
+                                    .map(String::from)
+                                    .collect()
+                            }
+                        })
+                        .unwrap_or_default();
+
+                    let set_ok = Command::new("/usr/sbin/networksetup")
+                        .args(["-setdnsservers", svc, &peer_host_str])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    if set_ok {
+                        saved_dns_services.push((svc.to_string(), prev_servers));
+                    }
+                }
             }
         }
 
@@ -1113,6 +1184,20 @@ mod platform {
 
         let cleanup_ifname = actual_name.clone();
         let cleanup = Box::new(move || {
+            for (svc, prev) in saved_dns_services {
+                let mut args = vec!["-setdnsservers".to_string(), svc];
+                if prev.is_empty() {
+                    args.push("Empty".to_string());
+                } else {
+                    args.extend(prev);
+                }
+                let _ = Command::new("/usr/sbin/networksetup").args(&args).output();
+            }
+            if added_peer_host {
+                let _ = Command::new("/sbin/route")
+                    .args(["-n", "delete", "-host", &peer_host_str, "-interface", &cleanup_ifname])
+                    .output();
+            }
             for cidr in installed_routes {
                 let _ = Command::new("/sbin/route")
                     .args(["-n", "delete", "-net", &cidr, "-interface", &cleanup_ifname])
@@ -1261,6 +1346,31 @@ mod platform {
                 .output();
 
             let gateway_ip = Ipv4Addr::from(u32::from(local_ip) + 1);
+            if ib.auto_route {
+                let _ = Command::new("netsh")
+                    .args([
+                        "interface",
+                        "ipv4",
+                        "set",
+                        "interface",
+                        &adapter_name,
+                        "metric=1",
+                    ])
+                    .output();
+                let _ = Command::new("netsh")
+                    .args([
+                        "interface",
+                        "ipv4",
+                        "set",
+                        "dnsservers",
+                        &format!("name={adapter_name}"),
+                        "source=static",
+                        &format!("address={gateway_ip}"),
+                        "register=none",
+                        "validate=no",
+                    ])
+                    .output();
+            }
             let mut added_routes = Vec::new();
             for net in &routes {
                 let cidr = net.to_string();

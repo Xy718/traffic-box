@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "tb-api"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "tb-config"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -2006,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "tb-dns"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "tb-inbound"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "tb-outbound"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "tb-procmap"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "dashmap",
  "libc",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "tb-router"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "tb-srs"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "tb-tun"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "tb-utls"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "traffic-box"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64",
