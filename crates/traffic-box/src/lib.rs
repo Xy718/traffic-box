@@ -25,6 +25,8 @@ impl RunningKernel {
         let rule_sets = Router::load_rule_sets(&cfg)?;
         let outbounds = OutboundManager::from_kernel_config(&cfg)?;
         let dns = DnsEngine::from_kernel_config(&cfg, Arc::clone(&outbounds), Arc::clone(&rule_sets))?;
+        let dns_resolver: Arc<dyn tb_outbound::OutboundDomainResolver> = Arc::clone(&dns) as _;
+        outbounds.set_domain_resolver(Arc::downgrade(&dns_resolver));
         let router = Router::from_kernel_config(
             &cfg,
             Arc::clone(&dns),

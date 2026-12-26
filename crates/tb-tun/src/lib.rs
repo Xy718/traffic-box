@@ -218,13 +218,14 @@ struct ActiveSmolFlow {
     bridge_rx: mpsc::Receiver<Vec<u8>>,
     pending_to_smol: VecDeque<u8>,
     proxy_eof: bool,
+    client_eof_sent: bool,
     last_active: StdInstant,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_tun_packet_engine(
+pub async fn run_tun_packet_engine(
     inbound_tag: String,
-    _local_v4: Ipv4Addr,
+    local_v4: Ipv4Addr,
     mtu: u32,
     mut from_dev: mpsc::Receiver<Vec<u8>>,
     to_dev: mpsc::Sender<Vec<u8>>,
@@ -242,13 +243,17 @@ async fn run_tun_packet_engine(
     let mut cfg = SmolConfig::new(HardwareAddress::Ip);
     cfg.random_seed = rand::random();
     let mut iface = Interface::new(cfg, &mut device, smol_now());
+    let gw_octets = local_v4.octets();
+    let gw_smol =
+        smoltcp::wire::Ipv4Address::new(gw_octets[0], gw_octets[1], gw_octets[2], gw_octets[3]);
     iface.set_any_ip(true);
     iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(IpAddress::v4(0, 0, 0, 0), 0));
+        // IMPORTANT: In `smoltcp 0.12`, `any_ip` ingress checks `self.has_ip_addr(router_addr)`
+        // using exact `probe.address() == router_addr` equality, while egress checks `cidr.contains_addr` (`/0`).
+        // Therefore `IpCidr` MUST carry the exact `local_v4` gateway IP with prefix_len `0`!
+        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(gw_smol), 0));
     });
-    let _ = iface
-        .routes_mut()
-        .add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(198, 51, 100, 1));
+    let _ = iface.routes_mut().add_default_ipv4_route(gw_smol);
 
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_flows: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), ActiveSmolFlow> = HashMap::new();
@@ -266,6 +271,8 @@ async fn run_tun_packet_engine(
                 handle_inbound_ip_packet(
                     pkt,
                     &inbound_tag,
+                    smol_now(),
+                    &mut iface,
                     &mut device,
                     &mut sockets,
                     &mut tcp_flows,
@@ -280,6 +287,8 @@ async fn run_tun_packet_engine(
                     handle_inbound_ip_packet(
                         more,
                         &inbound_tag,
+                        smol_now(),
+                        &mut iface,
                         &mut device,
                         &mut sockets,
                         &mut tcp_flows,
@@ -304,16 +313,33 @@ async fn run_tun_packet_engine(
         for (&key, flow) in tcp_flows.iter_mut() {
             let sock = sockets.get_mut::<SmolTcpSocket>(flow.handle);
 
-            // 1. Read received application bytes out of smoltcp -> forward to proxy task
-            if sock.can_recv() {
+            // 1. Read received application bytes out of smoltcp -> forward to proxy task with natural TCP window backpressure
+            while sock.can_recv() && flow.bridge_tx.capacity() > 0 {
                 let mut tmp = vec![0u8; 32768];
-                if let Ok(n) = sock.recv_slice(&mut tmp) {
-                    if n > 0 {
+                match sock.recv_slice(&mut tmp) {
+                    Ok(n) if n > 0 => {
                         tmp.truncate(n);
                         flow.last_active = StdInstant::now();
                         let _ = flow.bridge_tx.try_send(tmp);
                     }
+                    _ => break,
                 }
+            }
+
+            if !flow.client_eof_sent
+                && !sock.can_recv()
+                && flow.bridge_tx.capacity() > 0
+                && matches!(
+                    sock.state(),
+                    SmolTcpState::CloseWait
+                        | SmolTcpState::LastAck
+                        | SmolTcpState::Closing
+                        | SmolTcpState::TimeWait
+                        | SmolTcpState::Closed
+                )
+            {
+                flow.client_eof_sent = true;
+                let _ = flow.bridge_tx.try_send(Vec::new());
             }
 
             // 2. Pull return bytes from proxy task -> write into smoltcp tx buffer
@@ -375,6 +401,8 @@ async fn run_tun_packet_engine(
 fn handle_inbound_ip_packet(
     pkt: Vec<u8>,
     inbound_tag: &str,
+    now: SmolInstant,
+    iface: &mut Interface,
     device: &mut VirtualIpDevice,
     sockets: &mut SocketSet<'_>,
     tcp_flows: &mut HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), ActiveSmolFlow>,
@@ -501,16 +529,15 @@ fn handle_inbound_ip_packet(
                     RouteDecision::Outbound {
                         tag,
                         effective_host,
+                        resolved_ip,
                         ..
                     } => {
-                        let target = TargetAddr::new(
-                            if effective_host.is_empty() {
-                                dst_ip.to_string()
-                            } else {
-                                effective_host
-                            },
-                            dst_port,
-                        );
+                        let target_host = match (ob.is_direct_outbound(&tag), resolved_ip) {
+                            (true, Some(ip)) if !r.dns.fakeip.is_fake_ip(ip) => ip.to_string(),
+                            _ if !effective_host.is_empty() => effective_host,
+                            _ => dst_ip.to_string(),
+                        };
+                        let target = TargetAddr::new(target_host, dst_port);
                         let nat_key = (src_ip, src_port, tag.clone());
                         let sess = if let Some(s) = nat.get(&nat_key) {
                             Arc::clone(s.value())
@@ -563,9 +590,10 @@ fn handle_inbound_ip_packet(
             let is_syn_only = (flags & 0x12) == 0x02;
             let key = (src_ip, src_port, dst_ip, dst_port);
 
+            let mut created_listen = false;
             if is_syn_only && !tcp_flows.contains_key(&key) {
-                let rx_buf = SmolSocketBuffer::new(vec![0u8; 65536]);
-                let tx_buf = SmolSocketBuffer::new(vec![0u8; 65536]);
+                let rx_buf = SmolSocketBuffer::new(vec![0u8; 262144]);
+                let tx_buf = SmolSocketBuffer::new(vec![0u8; 262144]);
                 let mut tcp_sock = SmolTcpSocket::new(rx_buf, tx_buf);
                 tcp_sock.set_nagle_enabled(false);
                 tcp_sock.set_ack_delay(None);
@@ -583,9 +611,11 @@ fn handle_inbound_ip_packet(
                         bridge_rx: from_proxy_rx,
                         pending_to_smol: VecDeque::new(),
                         proxy_eof: false,
+                        client_eof_sent: false,
                         last_active: StdInstant::now(),
                     },
                 );
+                created_listen = true;
 
                 let proc_info = proc_mapper.lookup(false, src_port);
                 let r = Arc::clone(router);
@@ -611,6 +641,10 @@ fn handle_inbound_ip_packet(
             }
 
             device.rx_queue.push_back(pkt[..total_len].to_vec());
+            if created_listen {
+                // Immediately bind this new Listen socket to its exact SYN 4-tuple before any next SYN arrives!
+                let _ = iface.poll(now, device, sockets);
+            }
         }
         _ => {}
     }
@@ -673,18 +707,23 @@ async fn run_tun_tcp_proxy_tunnel(
             } => (tag, rule_summary, rule_payload, effective_host, resolved_ip),
         };
 
-    let target = TargetAddr::new(
-        if effective_host.is_empty() {
-            dst_ip.to_string()
-        } else {
-            effective_host.clone()
-        },
-        dst_port,
-    );
+    let display_host = if effective_host.is_empty() || effective_host.parse::<IpAddr>().is_ok() {
+        String::new()
+    } else {
+        effective_host.clone()
+    };
+
+    let dial_host = match (outbounds.is_direct_outbound(&ob_tag), resolved_ip) {
+        (true, Some(ip)) if !router.dns.fakeip.is_fake_ip(ip) => ip.to_string(),
+        _ if !effective_host.is_empty() => effective_host.clone(),
+        _ => dst_ip.to_string(),
+    };
+    let target = TargetAddr::new(dial_host, dst_port);
 
     let (remote_stream, chains) = match outbounds.dial_tcp_with_chain(&ob_tag, &target).await {
         Ok(res) => res,
         Err(e) => {
+            tracing::error!("inbound/{inbound_tag}: using outbound/proxy[{ob_tag}]: {e:#}");
             let _ = tx_to_smol.send(Vec::new()).await;
             let _ = waker.try_send(());
             return Err(e);
@@ -700,11 +739,7 @@ async fn run_tun_tcp_proxy_tunnel(
             .to_string(),
         source_port: peer.port().to_string(),
         destination_port: dst_port.to_string(),
-        host: if target.host.parse::<IpAddr>().is_ok() {
-            String::new()
-        } else {
-            target.host.clone()
-        },
+        host: display_host,
         dns_mode: if router.dns.fakeip.is_fake_ip(IpAddr::V4(dst_ip)) {
             "fake-ip".to_string()
         } else {
@@ -730,10 +765,12 @@ async fn run_tun_tcp_proxy_tunnel(
 
     let client_to_remote = async {
         if let Some(c0) = first_chunk {
+            let _ = waker.try_send(());
             remote_w.write_all(&c0).await?;
             remote_w.flush().await?;
         }
         while let Some(chunk) = rx_from_smol.recv().await {
+            let _ = waker.try_send(());
             if chunk.is_empty() {
                 break;
             }
@@ -1489,6 +1526,9 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tb_dns::{build_dns_query, parse_dns_answer_ips, DnsEngine, QTYPE_A};
+    use tokio::net::{TcpListener, UdpSocket};
 
     #[test]
     fn cidr_subtraction_excludes_private_and_vpn_ranges() {
@@ -1511,5 +1551,467 @@ mod tests {
         assert!(!res
             .iter()
             .any(|n| n.contains(&Ipv4Addr::new(192, 168, 1, 1))));
+    }
+
+    fn build_minimal_tls_client_hello(sni: &str) -> Vec<u8> {
+        let sni_bytes = sni.as_bytes();
+        // ServerName extension (0x0000)
+        let mut sni_ext_data = Vec::new();
+        let list_len = (3 + sni_bytes.len()) as u16;
+        sni_ext_data.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext_data.push(0x00); // host_name
+        sni_ext_data.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+        sni_ext_data.extend_from_slice(sni_bytes);
+
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&(sni_ext_data.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_ext_data);
+
+        let mut ch_body = Vec::new();
+        ch_body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy_version
+        ch_body.extend_from_slice(&[0x11u8; 32]); // random
+        ch_body.push(0x00); // session_id len
+        ch_body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites len
+        ch_body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        ch_body.push(0x01); // compression_methods len
+        ch_body.push(0x00); // null compression
+        ch_body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        ch_body.extend_from_slice(&exts);
+
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        let ch_len = ch_body.len() as u32;
+        hs.push(((ch_len >> 16) & 0xff) as u8);
+        hs.push(((ch_len >> 8) & 0xff) as u8);
+        hs.push((ch_len & 0xff) as u8);
+        hs.extend_from_slice(&ch_body);
+
+        let mut record = Vec::new();
+        record.push(0x16); // Handshake
+        record.extend_from_slice(&[0x03, 0x01]);
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+        record
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_raw_tun_tcp_exchange(
+        client_ip: Ipv4Addr,
+        client_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        tx_payload: &[u8],
+        expected_rx_len: usize,
+        to_tun: &mpsc::Sender<Vec<u8>>,
+        from_tun: &mut mpsc::Receiver<Vec<u8>>,
+    ) -> Vec<u8> {
+        let epoch = StdInstant::now();
+        let now_fn = || SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+
+        let mut c_dev = VirtualIpDevice::new(1500);
+        let mut c_cfg = SmolConfig::new(HardwareAddress::Ip);
+        c_cfg.random_seed = 0x5152_5354;
+        let mut c_iface = Interface::new(c_cfg, &mut c_dev, now_fn());
+        let co = client_ip.octets();
+        c_iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::v4(co[0], co[1], co[2], co[3]),
+                30,
+            ));
+        });
+        let _ = c_iface
+            .routes_mut()
+            .add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(198, 51, 100, 1));
+
+        let mut c_sockets = SocketSet::new(vec![]);
+        let mut c_sock = SmolTcpSocket::new(
+            SmolSocketBuffer::new(vec![0u8; 262144]),
+            SmolSocketBuffer::new(vec![0u8; 262144]),
+        );
+        c_sock.set_nagle_enabled(false);
+        c_sock.set_ack_delay(None);
+        let d_oct = dst_ip.octets();
+        c_sock
+            .connect(
+                c_iface.context(),
+                (
+                    IpAddress::v4(d_oct[0], d_oct[1], d_oct[2], d_oct[3]),
+                    dst_port,
+                ),
+                (IpAddress::v4(co[0], co[1], co[2], co[3]), client_port),
+            )
+            .expect("client smoltcp connect");
+        let c_handle = c_sockets.add(c_sock);
+
+        let mut sent_offset = 0usize;
+        let mut fin_sent = false;
+        let mut received = Vec::with_capacity(expected_rx_len);
+        let deadline = StdInstant::now() + Duration::from_secs(8);
+
+        while received.len() < expected_rx_len {
+            assert!(
+                StdInstant::now() < deadline,
+                "TUN raw IPv4 TCP exchange timed out (sent {}/{}, received {}/{})",
+                sent_offset,
+                tx_payload.len(),
+                received.len(),
+                expected_rx_len
+            );
+
+            let _ = c_iface.poll(now_fn(), &mut c_dev, &mut c_sockets);
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                to_tun.send(pkt).await.expect("send raw IPv4 packet to TUN");
+            }
+
+            {
+                let sock = c_sockets.get_mut::<SmolTcpSocket>(c_handle);
+                while sent_offset < tx_payload.len() && sock.can_send() {
+                    let n = sock
+                        .send_slice(&tx_payload[sent_offset..])
+                        .expect("client send_slice");
+                    if n == 0 {
+                        break;
+                    }
+                    sent_offset += n;
+                }
+                if sent_offset == tx_payload.len() && !fin_sent && sock.may_send() {
+                    sock.close();
+                    fin_sent = true;
+                }
+                while sock.can_recv() {
+                    let mut tmp = vec![0u8; 32768];
+                    let n = sock.recv_slice(&mut tmp).expect("client recv_slice");
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&tmp[..n]);
+                }
+            }
+
+            let _ = c_iface.poll(now_fn(), &mut c_dev, &mut c_sockets);
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                to_tun.send(pkt).await.expect("send raw IPv4 packet to TUN");
+            }
+
+            if received.len() >= expected_rx_len {
+                break;
+            }
+
+            match tokio::time::timeout(Duration::from_millis(5), from_tun.recv()).await {
+                Ok(Some(rx_pkt)) => {
+                    c_dev.rx_queue.push_back(rx_pkt);
+                    while let Ok(more) = from_tun.try_recv() {
+                        c_dev.rx_queue.push_back(more);
+                    }
+                }
+                Ok(None) => panic!("TUN packet engine closed unexpectedly"),
+                Err(_) => {}
+            }
+        }
+        received
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tun_raw_ipv4_tcp_handshake_tls_sni_fakeip_dns_direct_and_backpressure() {
+        // 1. Start mock upstream target TCP server that echoes back deterministic 512 KiB payload
+        let target_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_ln.local_addr().unwrap().port();
+
+        const UPLOAD_BODY_LEN: usize = 512 * 1024;
+        const DOWNLOAD_LEN: usize = 512 * 1024;
+
+        let ch_prefix = build_minimal_tls_client_hello("morepilot.nodesk.example");
+        let expected_total_upload = ch_prefix.len() + UPLOAD_BODY_LEN;
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = target_ln.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = vec![0u8; 32768];
+                    while let Ok(n) = s.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf == b"PING_FAKEIP_DIRECT\n" {
+                            let _ = s.write_all(b"PONG_FAKEIP_DIRECT\n").await;
+                            let _ = s.shutdown().await;
+                            return;
+                        }
+                        if buf.starts_with(b"FLOW-") && buf.len() >= 10 {
+                            let mut ack = b"ACK-".to_vec();
+                            ack.extend_from_slice(&buf[..10]);
+                            let _ = s.write_all(&ack).await;
+                            let _ = s.shutdown().await;
+                            return;
+                        }
+                    }
+                    if buf.len() == expected_total_upload {
+                        let mut reply = vec![0u8; DOWNLOAD_LEN];
+                        for (i, b) in reply.iter_mut().enumerate() {
+                            *b = ((i * 31 + 7) & 0xff) as u8;
+                        }
+                        let _ = s.write_all(&reply).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        // 2. Start mock `dns-direct` UDP DNS server that resolves `.invalid` domain to 127.0.0.1
+        // (`.invalid` is guaranteed by RFC 6761 to NEVER resolve via OS `getaddrinfo()`!)
+        let dns_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dns_port = dns_sock.local_addr().unwrap().port();
+        let dns_hits = Arc::new(AtomicUsize::new(0));
+        {
+            let sock = Arc::clone(&dns_sock);
+            let hits = Arc::clone(&dns_hits);
+            tokio::spawn(async move {
+                let mut qbuf = [0u8; 512];
+                while let Ok((n, peer)) = sock.recv_from(&mut qbuf).await {
+                    if n < 17 {
+                        continue;
+                    }
+                    hits.fetch_add(1, AtomicOrdering::Relaxed);
+                    let mut pos = 12usize;
+                    while pos < n && qbuf[pos] != 0 {
+                        pos += 1 + (qbuf[pos] as usize);
+                    }
+                    let qend = (pos + 5).min(n);
+                    let mut resp = Vec::with_capacity(qend + 16);
+                    resp.extend_from_slice(&[
+                        qbuf[0], qbuf[1], 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+                        0x00,
+                    ]);
+                    resp.extend_from_slice(&qbuf[12..qend]);
+                    resp.extend_from_slice(&[
+                        0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
+                        127, 0, 0, 1,
+                    ]);
+                    let _ = sock.send_to(&resp, peer).await;
+                }
+            });
+        }
+
+        // 3. Build KernelConfig with Fake-IP + `dns-direct` (`default_domain_resolver`) + `block` final route
+        let raw_cfg = serde_json::json!({
+            "dns": {
+                "servers": [
+                    {
+                        "tag": "dns-direct",
+                        "type": "udp",
+                        "server": "127.0.0.1",
+                        "server_port": dns_port
+                    },
+                    {
+                        "tag": "dns-fakeip",
+                        "type": "fakeip",
+                        "inet4_range": "198.18.0.0/15"
+                    }
+                ],
+                "rules": [
+                    {
+                        "query_type": ["A", "AAAA"],
+                        "server": "dns-fakeip"
+                    }
+                ],
+                "final": "dns-direct"
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct-nic" },
+                { "type": "block", "tag": "block" }
+            ],
+            "route": {
+                "default_domain_resolver": "dns-direct",
+                "rules": [
+                    { "inbound": ["tun-test"], "port": [53], "action": "hijack-dns" },
+                    { "inbound": ["tun-test"], "action": "sniff" },
+                    {
+                        "domain_suffix": ["nodesk.example", "intranet-only.invalid"],
+                        "outbound": "direct-nic"
+                    },
+                    {
+                        "ip_cidr": ["127.0.0.1/32"],
+                        "port": [target_port],
+                        "outbound": "direct-nic"
+                    }
+                ],
+                "final": "block"
+            }
+        });
+        let cfg: KernelConfig = serde_json::from_value(raw_cfg).unwrap();
+        let rule_sets = Router::load_rule_sets(&cfg).unwrap();
+        let outbounds = OutboundManager::from_kernel_config(&cfg).unwrap();
+        let dns =
+            DnsEngine::from_kernel_config(&cfg, Arc::clone(&outbounds), Arc::clone(&rule_sets))
+                .unwrap();
+        let resolver_arc: Arc<dyn tb_outbound::OutboundDomainResolver> = Arc::clone(&dns) as _;
+        outbounds.set_domain_resolver(Arc::downgrade(&resolver_arc));
+        let router =
+            Router::from_kernel_config(&cfg, Arc::clone(&dns), Arc::clone(&outbounds), rule_sets)
+                .unwrap();
+        let proc_mapper = Arc::new(ProcessMapper::new());
+
+        let (to_tun_tx, to_tun_rx) = mpsc::channel::<Vec<u8>>(4096);
+        let (from_tun_tx, mut from_tun_rx) = mpsc::channel::<Vec<u8>>(4096);
+
+        let engine_task = tokio::spawn(run_tun_packet_engine(
+            "tun-test".to_string(),
+            Ipv4Addr::new(198, 51, 100, 1),
+            1500,
+            to_tun_rx,
+            from_tun_tx,
+            router,
+            outbounds,
+            proc_mapper,
+        ));
+
+        // === Subtest A: Real-IP destination + TLS ClientHello SNI (`morepilot.nodesk.example`) + 512 KiB bi-directional transfer ===
+        let mut full_upload = ch_prefix.clone();
+        for i in 0..UPLOAD_BODY_LEN {
+            full_upload.push(((i * 17 + 3) & 0xff) as u8);
+        }
+        let downloaded = drive_raw_tun_tcp_exchange(
+            Ipv4Addr::new(198, 51, 100, 2),
+            40100,
+            Ipv4Addr::new(127, 0, 0, 1),
+            target_port,
+            &full_upload,
+            DOWNLOAD_LEN,
+            &to_tun_tx,
+            &mut from_tun_rx,
+        )
+        .await;
+        assert_eq!(downloaded.len(), DOWNLOAD_LEN);
+        for (i, &b) in downloaded.iter().enumerate() {
+            assert_eq!(b, ((i * 31 + 7) & 0xff) as u8, "byte mismatch at offset {i}");
+        }
+        // Because dst_ip (127.0.0.1) was already a real non-Fake-IP, `direct-nic` reused it directly with zero DNS queries!
+        assert_eq!(dns_hits.load(AtomicOrdering::Relaxed), 0);
+
+        // === Subtest B: Pure-TUN UDP:53 Fake-IP -> Raw IPv4 TCP to 198.18.x.x -> `direct-nic` resolves `.invalid` via `dns-direct` ===
+        let dns_wire = build_dns_query("api.intranet-only.invalid", QTYPE_A);
+        let udp_dns_pkt = build_ipv4_udp_packet(
+            Ipv4Addr::new(198, 51, 100, 2),
+            53000,
+            Ipv4Addr::new(198, 51, 100, 1),
+            53,
+            &dns_wire,
+        );
+        to_tun_tx.send(udp_dns_pkt).await.unwrap();
+        let dns_ip_reply = tokio::time::timeout(Duration::from_secs(2), from_tun_rx.recv())
+            .await
+            .expect("timeout waiting for TUN hijack-dns reply")
+            .expect("TUN closed");
+        assert_eq!(dns_ip_reply[9], 17, "expected UDP DNS response");
+        let ihl = ((dns_ip_reply[0] & 0x0f) as usize) * 4;
+        let dns_payload = &dns_ip_reply[ihl + 8..];
+        let fake_ips = parse_dns_answer_ips(dns_payload, QTYPE_A).unwrap();
+        let IpAddr::V4(fake_v4) = fake_ips[0] else {
+            panic!("expected IPv4 Fake-IP");
+        };
+        assert_eq!(fake_v4.octets()[0], 198);
+        assert!(fake_v4.octets()[1] == 18 || fake_v4.octets()[1] == 19);
+
+        let pong = drive_raw_tun_tcp_exchange(
+            Ipv4Addr::new(198, 51, 100, 2),
+            40101,
+            fake_v4,
+            target_port,
+            b"PING_FAKEIP_DIRECT\n",
+            b"PONG_FAKEIP_DIRECT\n".len(),
+            &to_tun_tx,
+            &mut from_tun_rx,
+        )
+        .await;
+        assert_eq!(&pong, b"PONG_FAKEIP_DIRECT\n");
+        assert!(
+            dns_hits.load(AtomicOrdering::Relaxed) >= 1,
+            "expected direct-nic to resolve Fake-IP domain via dns-direct OutboundDomainResolver"
+        );
+
+        // === Subtest C: Truly simultaneous burst of 4 TCP SYNs to identical (dst_ip, dst_port) ===
+        {
+            let epoch = StdInstant::now();
+            let now_fn = || SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+            let mut c_dev = VirtualIpDevice::new(1500);
+            let mut c_cfg = SmolConfig::new(HardwareAddress::Ip);
+            c_cfg.random_seed = 0x7788_99aa;
+            let mut c_iface = Interface::new(c_cfg, &mut c_dev, now_fn());
+            c_iface.update_ip_addrs(|addrs| {
+                let _ = addrs.push(IpCidr::new(IpAddress::v4(198, 51, 100, 2), 30));
+            });
+            let _ = c_iface
+                .routes_mut()
+                .add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(198, 51, 100, 1));
+
+            let mut c_sockets = SocketSet::new(vec![]);
+            let ports = [41001u16, 41002, 41003, 41004];
+            let mut handles = Vec::new();
+            for &p in &ports {
+                let mut s = SmolTcpSocket::new(
+                    SmolSocketBuffer::new(vec![0u8; 65536]),
+                    SmolSocketBuffer::new(vec![0u8; 65536]),
+                );
+                s.connect(
+                    c_iface.context(),
+                    (IpAddress::v4(127, 0, 0, 1), target_port),
+                    (IpAddress::v4(198, 51, 100, 2), p),
+                )
+                .unwrap();
+                handles.push((p, c_sockets.add(s), false, Vec::<u8>::new()));
+            }
+            // Emit all 4 SYN packets in a single burst into TUN before reading any reply!
+            let _ = c_iface.poll(now_fn(), &mut c_dev, &mut c_sockets);
+            assert_eq!(c_dev.tx_queue.len(), 4, "expected 4 simultaneous SYN packets");
+            while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                to_tun_tx.send(pkt).await.unwrap();
+            }
+
+            let deadline = StdInstant::now() + Duration::from_secs(6);
+            while handles.iter().any(|(_, _, _, rx)| rx.len() < 14) {
+                assert!(StdInstant::now() < deadline, "simultaneous 4-SYN burst timed out");
+                let _ = c_iface.poll(now_fn(), &mut c_dev, &mut c_sockets);
+                for (p, h, sent, rx) in &mut handles {
+                    let sock = c_sockets.get_mut::<SmolTcpSocket>(*h);
+                    if !*sent && sock.can_send() {
+                        let msg = format!("FLOW-{p}");
+                        assert_eq!(sock.send_slice(msg.as_bytes()).unwrap(), msg.len());
+                        sock.close();
+                        *sent = true;
+                    }
+                    while sock.can_recv() {
+                        let mut tmp = [0u8; 64];
+                        let n = sock.recv_slice(&mut tmp).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        rx.extend_from_slice(&tmp[..n]);
+                    }
+                }
+                let _ = c_iface.poll(now_fn(), &mut c_dev, &mut c_sockets);
+                while let Some(pkt) = c_dev.tx_queue.pop_front() {
+                    to_tun_tx.send(pkt).await.unwrap();
+                }
+                if let Ok(Some(rx_pkt)) =
+                    tokio::time::timeout(Duration::from_millis(5), from_tun_rx.recv()).await
+                {
+                    c_dev.rx_queue.push_back(rx_pkt);
+                    while let Ok(more) = from_tun_rx.try_recv() {
+                        c_dev.rx_queue.push_back(more);
+                    }
+                }
+            }
+            for (p, _, _, rx) in &handles {
+                assert_eq!(rx, format!("ACK-FLOW-{p}").as_bytes());
+            }
+        }
+
+        drop(to_tun_tx);
+        let _ = engine_task.await;
     }
 }

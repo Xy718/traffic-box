@@ -319,9 +319,16 @@ async fn run_socks5_udp_associate(
                     RouteDecision::Outbound {
                         tag,
                         effective_host,
+                        resolved_ip,
                         ..
                     } => {
-                        if !effective_host.is_empty() {
+                        if outbounds.is_direct_outbound(&tag) {
+                            if let Some(ip) = resolved_ip {
+                                target.host = ip.to_string();
+                            } else if !effective_host.is_empty() {
+                                target.host = effective_host;
+                            }
+                        } else if !effective_host.is_empty() {
                             target.host = effective_host;
                         }
                         let sess = if let Some(s) = sessions.get(&tag) {
@@ -598,8 +605,19 @@ pub async fn dispatch_tcp_tunnel(
     if resolved_ip.is_some() {
         dest_ip = resolved_ip;
     }
+    let display_host = if target.host.parse::<IpAddr>().is_ok() {
+        String::new()
+    } else {
+        target.host.clone()
+    };
+    let dial_target = match (outbounds.is_direct_outbound(&ob_tag), dest_ip) {
+        (true, Some(ip)) if !router.dns.fakeip.is_fake_ip(ip) => {
+            TargetAddr::new(ip.to_string(), target.port)
+        }
+        _ => target.clone(),
+    };
 
-    let (remote_stream, chains) = match outbounds.dial_tcp_with_chain(&ob_tag, &target).await {
+    let (remote_stream, chains) = match outbounds.dial_tcp_with_chain(&ob_tag, &dial_target).await {
         Ok(ok) => ok,
         Err(e) => {
             tracing::error!("inbound/{inbound_tag}: using outbound/proxy[{ob_tag}]: {e:#}");
@@ -614,11 +632,7 @@ pub async fn dispatch_tcp_tunnel(
         destination_ip: dest_ip.map(|i| i.to_string()).unwrap_or_default(),
         source_port: peer.port().to_string(),
         destination_port: target.port.to_string(),
-        host: if target.host.parse::<IpAddr>().is_ok() {
-            String::new()
-        } else {
-            target.host.clone()
-        },
+        host: display_host,
         dns_mode: "normal".to_string(),
         process_path: proc_info
             .as_ref()

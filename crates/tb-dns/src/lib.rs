@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tb_config::{DnsRuleConfig, DnsServerConfig, KernelConfig};
-use tb_outbound::{OutboundManager, TargetAddr};
+use tb_outbound::{without_outbound_resolver, OutboundDomainResolver, OutboundManager, TargetAddr};
 use tb_srs::CompiledRuleSet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -192,6 +192,7 @@ struct CachedDnsEntry {
 pub struct DnsEngine {
     servers: HashMap<String, CompiledDnsServer>,
     final_server: String,
+    default_domain_resolver: Option<String>,
     global_ipv4_only: bool,
     rules: Vec<CompiledDnsRule>,
     rule_sets: Arc<HashMap<String, Arc<CompiledRuleSet>>>,
@@ -261,6 +262,17 @@ impl DnsEngine {
             .or(first_tag)
             .unwrap_or_else(|| "dns-local".to_string());
 
+        let default_domain_resolver = cfg
+            .route
+            .as_ref()
+            .and_then(|r| r.default_domain_resolver.as_ref())
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.get("server").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            })
+            .filter(|tag| servers.contains_key(tag));
+
         let persist_path = cfg
             .experimental
             .as_ref()
@@ -309,6 +321,7 @@ impl DnsEngine {
         Ok(Arc::new(Self {
             servers,
             final_server,
+            default_domain_resolver,
             global_ipv4_only,
             rules,
             rule_sets,
@@ -424,6 +437,21 @@ impl DnsEngine {
         self.resolve_with_server(srv, &clean, QTYPE_A, false).await
     }
 
+    pub fn default_domain_resolver_tag(&self) -> Option<&str> {
+        self.default_domain_resolver.as_deref()
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboundDomainResolver for DnsEngine {
+    async fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>> {
+        self.resolve_real_ips(host, self.default_domain_resolver.as_deref())
+            .await
+    }
+}
+
+impl DnsEngine {
+
     async fn resolve_with_server(
         &self,
         srv: &CompiledDnsServer,
@@ -448,29 +476,35 @@ impl DnsEngine {
             DnsUpstreamKind::Udp { addr, detour } => {
                 let wire = build_dns_query(domain, qtype);
                 let ob_tag = detour.as_deref().unwrap_or("direct");
-                let (sess, _) = self.outbounds.open_udp_session(ob_tag, addr).await?;
-                sess.send_to(&wire, addr).await?;
-                let (resp, _) =
-                    tokio::time::timeout(Duration::from_secs(4), sess.recv_from()).await??;
-                parse_dns_answer_ips(&resp, qtype)?
+                without_outbound_resolver(async {
+                    let (sess, _) = self.outbounds.open_udp_session(ob_tag, addr).await?;
+                    sess.send_to(&wire, addr).await?;
+                    let (resp, _) =
+                        tokio::time::timeout(Duration::from_secs(4), sess.recv_from()).await??;
+                    parse_dns_answer_ips(&resp, qtype)
+                })
+                .await?
             }
             DnsUpstreamKind::Tcp { addr, detour } => {
                 let wire = build_dns_query(domain, qtype);
                 let ob_tag = detour.as_deref().unwrap_or("direct");
-                let (mut stream, _) = self.outbounds.dial_tcp_with_chain(ob_tag, addr).await?;
-                let mut framed = Vec::with_capacity(2 + wire.len());
-                framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
-                framed.extend_from_slice(&wire);
-                stream.write_all(&framed).await?;
-                stream.flush().await?;
-                let mut lbuf = [0u8; 2];
-                tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut lbuf))
-                    .await??;
-                let rlen = u16::from_be_bytes(lbuf) as usize;
-                let mut resp = vec![0u8; rlen];
-                tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut resp))
-                    .await??;
-                parse_dns_answer_ips(&resp, qtype)?
+                without_outbound_resolver(async {
+                    let (mut stream, _) = self.outbounds.dial_tcp_with_chain(ob_tag, addr).await?;
+                    let mut framed = Vec::with_capacity(2 + wire.len());
+                    framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
+                    framed.extend_from_slice(&wire);
+                    stream.write_all(&framed).await?;
+                    stream.flush().await?;
+                    let mut lbuf = [0u8; 2];
+                    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut lbuf))
+                        .await??;
+                    let rlen = u16::from_be_bytes(lbuf) as usize;
+                    let mut resp = vec![0u8; rlen];
+                    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut resp))
+                        .await??;
+                    parse_dns_answer_ips(&resp, qtype)
+                })
+                .await?
             }
             DnsUpstreamKind::Https {
                 host,
@@ -483,9 +517,10 @@ impl DnsEngine {
                     .as_deref()
                     .filter(|d| !d.is_empty())
                     .unwrap_or("direct");
-                let resp = self
-                    .exchange_doh_via_outbound(dt, host, *port, path, &wire)
-                    .await?;
+                let resp = without_outbound_resolver(
+                    self.exchange_doh_via_outbound(dt, host, *port, path, &wire),
+                )
+                .await?;
                 parse_dns_answer_ips(&resp, qtype)?
             }
         };

@@ -25,7 +25,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
 
-pub const TRAFFIC_BOX_VERSION: &str = "1.0.1";
+pub const TRAFFIC_BOX_VERSION: &str = "1.0.2";
 
 #[derive(Clone)]
 pub struct ClashApiState {

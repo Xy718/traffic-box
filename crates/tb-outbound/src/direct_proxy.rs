@@ -1,5 +1,6 @@
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -17,6 +18,48 @@ use crate::transport::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[async_trait]
+pub trait OutboundDomainResolver: Send + Sync {
+    async fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>>;
+}
+
+tokio::task_local! {
+    static CURRENT_OUTBOUND_RESOLVER: Weak<dyn OutboundDomainResolver>;
+    static IN_DNS_UPSTREAM_DIAL: bool;
+}
+
+pub async fn with_outbound_resolver<F: Future>(
+    resolver: Option<Weak<dyn OutboundDomainResolver>>,
+    fut: F,
+) -> F::Output {
+    if let Some(weak) = resolver {
+        CURRENT_OUTBOUND_RESOLVER.scope(weak, fut).await
+    } else {
+        fut.await
+    }
+}
+
+pub async fn without_outbound_resolver<F: Future>(fut: F) -> F::Output {
+    IN_DNS_UPSTREAM_DIAL.scope(true, fut).await
+}
+
+pub fn current_outbound_resolver_weak() -> Option<Weak<dyn OutboundDomainResolver>> {
+    CURRENT_OUTBOUND_RESOLVER
+        .try_with(|w| w.clone())
+        .ok()
+}
+
+#[inline]
+pub fn is_rfc2544_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
 
 /// Dials a direct TCP socket, honoring optional `bind_interface` and `inet4_bind_address`
 /// so traffic bypasses `utun` / `WinTun` virtual interfaces cleanly without routing loops.
@@ -37,15 +80,57 @@ pub async fn dial_direct_tcp(
 }
 
 pub async fn resolve_target_addrs(target: &TargetAddr) -> Result<Vec<SocketAddr>> {
+    resolve_target_addrs_with(target, current_outbound_resolver_weak().as_ref()).await
+}
+
+pub async fn resolve_target_addrs_with(
+    target: &TargetAddr,
+    explicit_resolver: Option<&Weak<dyn OutboundDomainResolver>>,
+) -> Result<Vec<SocketAddr>> {
     if let Ok(ip) = target.host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, target.port)]);
     }
+    if target.host.eq_ignore_ascii_case("localhost") {
+        return Ok(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            target.port,
+        )]);
+    }
+
+    let in_dns_dial = IN_DNS_UPSTREAM_DIAL.try_with(|v| *v).unwrap_or(false);
+    if !in_dns_dial {
+        if let Some(resolver) = explicit_resolver.and_then(|w| w.upgrade()) {
+            if let Ok(ips) = resolver.resolve_host(&target.host).await {
+                let mut v4 = Vec::new();
+                let mut v6 = Vec::new();
+                for ip in ips {
+                    if is_rfc2544_fake_ip(ip) {
+                        continue;
+                    }
+                    let sa = SocketAddr::new(ip, target.port);
+                    if sa.is_ipv4() {
+                        v4.push(sa);
+                    } else {
+                        v6.push(sa);
+                    }
+                }
+                v4.extend(v6);
+                if !v4.is_empty() {
+                    return Ok(v4);
+                }
+            }
+        }
+    }
+
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     let resolved = lookup_host((target.host.as_str(), target.port))
         .await
         .with_context(|| format!("DNS lookup failed for {}", target.host))?;
     for sa in resolved {
+        if is_rfc2544_fake_ip(sa.ip()) {
+            continue;
+        }
         if sa.is_ipv4() {
             v4.push(sa);
         } else {
@@ -54,7 +139,10 @@ pub async fn resolve_target_addrs(target: &TargetAddr) -> Result<Vec<SocketAddr>
     }
     v4.extend(v6);
     if v4.is_empty() {
-        bail!("DNS returned zero addresses for {}", target.host);
+        bail!(
+            "DNS returned zero non-Fake-IP addresses for {}",
+            target.host
+        );
     }
     Ok(v4)
 }
@@ -196,6 +284,7 @@ fn bind_socket_to_interface(
 pub struct DirectUdpSession {
     sock: UdpSocket,
     lo_sock: Option<UdpSocket>,
+    resolver: Option<Weak<dyn OutboundDomainResolver>>,
 }
 
 impl DirectUdpSession {
@@ -203,6 +292,18 @@ impl DirectUdpSession {
     pub fn new(
         bind_interface: Option<&str>,
         inet4_bind_address: Option<&str>,
+    ) -> Result<BoxUdpSession> {
+        Self::new_with_resolver(
+            bind_interface,
+            inet4_bind_address,
+            current_outbound_resolver_weak(),
+        )
+    }
+
+    pub fn new_with_resolver(
+        bind_interface: Option<&str>,
+        inet4_bind_address: Option<&str>,
+        resolver: Option<Weak<dyn OutboundDomainResolver>>,
     ) -> Result<BoxUdpSession> {
         let sock = bind_udp_socket(true, bind_interface, inet4_bind_address)?;
         let has_bind = bind_interface.map(|s| !s.trim().is_empty()).unwrap_or(false)
@@ -212,14 +313,24 @@ impl DirectUdpSession {
         } else {
             None
         };
-        Ok(Box::new(Self { sock, lo_sock }))
+        Ok(Box::new(Self {
+            sock,
+            lo_sock,
+            resolver,
+        }))
     }
 }
 
 #[async_trait]
 impl UdpRelaySession for DirectUdpSession {
     async fn send_to(&self, payload: &[u8], target: &TargetAddr) -> Result<()> {
-        let addrs = resolve_target_addrs(target).await?;
+        let addrs = resolve_target_addrs_with(
+            target,
+            self.resolver
+                .as_ref()
+                .or(current_outbound_resolver_weak().as_ref()),
+        )
+        .await?;
         let dst = addrs
             .into_iter()
             .find(|a| a.is_ipv4())

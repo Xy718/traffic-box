@@ -7,7 +7,7 @@ pub mod vmess_vless;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
@@ -21,7 +21,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub use direct_proxy::{dial_direct_tcp, DirectUdpSession};
+pub use direct_proxy::{
+    dial_direct_tcp, is_rfc2544_fake_ip, with_outbound_resolver, without_outbound_resolver,
+    DirectUdpSession, OutboundDomainResolver,
+};
 pub use transport::{
     AsyncStream, BoxStream, BoxUdpSession, MeteredStream, PrefixedStream, TargetAddr,
     UdpRelaySession,
@@ -272,6 +275,7 @@ pub struct OutboundManager {
     hy2_clients: HashMap<String, Arc<Hysteria2Client>>,
     tuic_clients: HashMap<String, Arc<TuicV5Client>>,
     anytls_pool: DashMap<String, Arc<AsyncMutex<Option<Arc<AnyTlsSession>>>>>,
+    domain_resolver: OnceLock<Weak<dyn OutboundDomainResolver>>,
     pub tracker: Arc<ConnectionTracker>,
 }
 
@@ -386,6 +390,7 @@ impl OutboundManager {
             hy2_clients,
             tuic_clients,
             anytls_pool,
+            domain_resolver: OnceLock::new(),
             tracker: ConnectionTracker::new(),
         });
 
@@ -403,6 +408,33 @@ impl OutboundManager {
 
     pub fn outbound_config(&self, tag: &str) -> Option<&OutboundConfig> {
         self.configs.get(tag)
+    }
+
+    pub fn set_domain_resolver(&self, resolver: Weak<dyn OutboundDomainResolver>) {
+        let _ = self.domain_resolver.set(resolver);
+    }
+
+    pub fn domain_resolver_weak(&self) -> Option<Weak<dyn OutboundDomainResolver>> {
+        self.domain_resolver.get().cloned()
+    }
+
+    /// Returns true if `tag` (after resolving any selector/urltest chain) points to a `direct` outbound.
+    pub fn is_direct_outbound(&self, tag: &str) -> bool {
+        let mut cur = tag;
+        let mut visited = 0usize;
+        let mut owned_cur: String;
+        while let Some(grp) = self.selectors.get(cur) {
+            visited += 1;
+            if visited > 16 {
+                return false;
+            }
+            owned_cur = grp.selected.load().as_ref().clone();
+            cur = &owned_cur;
+        }
+        match self.configs.get(cur) {
+            Some(ob) => ob.r#type == "direct",
+            None => cur == "direct",
+        }
     }
 
     pub fn select_outbound(&self, group_tag: &str, target_tag: &str) -> Result<()> {
@@ -481,6 +513,18 @@ impl OutboundManager {
     /// Resolves selectors/urltests and dials `target`, returning `(stream, chain_tags)`.
     /// Note: `chain_tags` is ordered leaf-first `[leaf_tag, ..., root_selector_tag]` matching Clash API `chains`!
     pub async fn dial_tcp_with_chain(
+        self: &Arc<Self>,
+        outbound_tag: &str,
+        target: &TargetAddr,
+    ) -> Result<(BoxStream, Vec<String>)> {
+        with_outbound_resolver(
+            self.domain_resolver_weak(),
+            self.dial_tcp_with_chain_inner(outbound_tag, target),
+        )
+        .await
+    }
+
+    async fn dial_tcp_with_chain_inner(
         self: &Arc<Self>,
         outbound_tag: &str,
         target: &TargetAddr,
@@ -691,6 +735,18 @@ impl OutboundManager {
     }
 
     pub async fn open_udp_session(
+        self: &Arc<Self>,
+        outbound_tag: &str,
+        initial_target: &TargetAddr,
+    ) -> Result<(BoxUdpSession, Vec<String>)> {
+        with_outbound_resolver(
+            self.domain_resolver_weak(),
+            self.open_udp_session_inner(outbound_tag, initial_target),
+        )
+        .await
+    }
+
+    async fn open_udp_session_inner(
         self: &Arc<Self>,
         outbound_tag: &str,
         initial_target: &TargetAddr,
