@@ -188,7 +188,21 @@ async fn wait_for_termination_signal() {
             } => {}
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+        let mut c = ctrl_c().ok();
+        let mut brk = ctrl_break().ok();
+        let mut cls = ctrl_close().ok();
+        let mut shut = ctrl_shutdown().ok();
+        tokio::select! {
+            _ = async { if let Some(s) = &mut c { let _ = s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+            _ = async { if let Some(s) = &mut brk { let _ = s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+            _ = async { if let Some(s) = &mut cls { let _ = s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+            _ = async { if let Some(s) = &mut shut { let _ = s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
     }

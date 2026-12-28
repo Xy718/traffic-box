@@ -1255,10 +1255,22 @@ mod platform {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
+    use md5::{Digest, Md5};
     use std::ffi::c_void;
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
+        GetIpInterfaceEntry, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
+        InitializeUnicastIpAddressEntry, SetIpInterfaceEntry, MIB_IPFORWARD_ROW2,
+        MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows_sys::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     type WintunAdapterHandle = *mut c_void;
     type WintunSessionHandle = *mut c_void;
@@ -1269,6 +1281,23 @@ mod platform {
         d2: u16,
         d3: u16,
         d4: [u8; 8],
+    }
+
+    #[derive(Clone, Copy)]
+    struct SendableRouteRow(MIB_IPFORWARD_ROW2);
+    unsafe impl Send for SendableRouteRow {}
+
+    fn deterministic_wintun_guid(name: &str) -> Guid {
+        let mut hasher = Md5::new();
+        hasher.update(b"wintun");
+        hasher.update(name.as_bytes());
+        let sum = hasher.finalize();
+        Guid {
+            d1: u32::from_le_bytes([sum[0], sum[1], sum[2], sum[3]]),
+            d2: u16::from_le_bytes([sum[4], sum[5]]),
+            d3: u16::from_le_bytes([sum[6], sum[7]]),
+            d4: [sum[8], sum[9], sum[10], sum[11], sum[12], sum[13], sum[14], sum[15]],
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -1316,6 +1345,9 @@ mod platform {
             > = lib.get(b"WintunStartSession\0")?;
             let end_session: libloading::Symbol<unsafe extern "system" fn(WintunSessionHandle)> =
                 lib.get(b"WintunEndSession\0")?;
+            let get_adapter_luid: libloading::Symbol<
+                unsafe extern "system" fn(WintunAdapterHandle, *mut NET_LUID_LH),
+            > = lib.get(b"WintunGetAdapterLUID\0")?;
             let get_read_event: libloading::Symbol<
                 unsafe extern "system" fn(WintunSessionHandle) -> *mut c_void,
             > = lib.get(b"WintunGetReadWaitEvent\0")?;
@@ -1336,16 +1368,11 @@ mod platform {
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            let tunnel_w: Vec<u16> = "TrafficBox"
+            let tunnel_w: Vec<u16> = "MyHomeIP"
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            let guid = Guid {
-                d1: 0x7472_6166,
-                d2: 0x6669,
-                d3: 0x6362,
-                d4: [0x6f, 0x78, 0x00, 0x01, 0x20, 0x26, 0x03, 0x00],
-            };
+            let guid = deterministic_wintun_guid(&adapter_name);
 
             let adapter = create_adapter(name_w.as_ptr(), tunnel_w.as_ptr(), &guid);
             if adapter.is_null() {
@@ -1357,44 +1384,60 @@ mod platform {
                 bail!("WintunStartSession failed");
             }
 
-            // Configure static IP, mask, and MTU via `netsh`
-            let _ = Command::new("netsh")
-                .args([
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "address",
-                    &format!("name={adapter_name}"),
-                    "source=static",
-                    &format!("addr={local_ip}"),
-                    &format!("mask={}", tun_net.netmask()),
-                ])
-                .output();
-            let _ = Command::new("netsh")
-                .args([
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "subinterface",
-                    &adapter_name,
-                    &format!("mtu={mtu}"),
-                    "store=active",
-                ])
-                .output();
+            let mut adapter_luid: NET_LUID_LH = std::mem::zeroed();
+            get_adapter_luid(adapter, &mut adapter_luid);
 
+            // 1. Configure static IPv4 address in-process (<0.2ms, zero DAD delay via IpDadStatePreferred)
+            let mut addr_row: MIB_UNICASTIPADDRESS_ROW = std::mem::zeroed();
+            InitializeUnicastIpAddressEntry(&mut addr_row);
+            addr_row.InterfaceLuid = adapter_luid;
+            addr_row.Address.Ipv4.sin_family = AF_INET;
+            addr_row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(local_ip.octets());
+            addr_row.OnLinkPrefixLength = tun_net.prefix_len();
+            addr_row.DadState = IpDadStatePreferred;
+            let _ = CreateUnicastIpAddressEntry(&addr_row);
+
+            // 2. Configure MTU and interface metric=1 in-process via SetIpInterfaceEntry (<0.2ms)
+            let mut if_row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+            InitializeIpInterfaceEntry(&mut if_row);
+            if_row.Family = AF_INET;
+            if_row.InterfaceLuid = adapter_luid;
+            if GetIpInterfaceEntry(&mut if_row) == 0 {
+                if_row.NlMtu = mtu;
+                if_row.SitePrefixLength = 0;
+                if ib.auto_route {
+                    if_row.UseAutomaticMetric = 0;
+                    if_row.Metric = 1;
+                }
+                let _ = SetIpInterfaceEntry(&mut if_row);
+            }
+
+            // 3. Add all split IPv4 routes in-process via CreateIpForwardEntry2 (<1ms total instead of 180x netsh.exe!)
             let gateway_ip = Ipv4Addr::from(u32::from(local_ip) + 1);
+            let mut added_routes: Vec<SendableRouteRow> = Vec::with_capacity(routes.len());
+            for net in &routes {
+                let mut row: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+                InitializeIpForwardEntry(&mut row);
+                row.InterfaceLuid = adapter_luid;
+                row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+                row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr =
+                    u32::from_ne_bytes(net.network().octets());
+                row.DestinationPrefix.PrefixLength = net.prefix_len();
+                row.NextHop.Ipv4.sin_family = AF_INET;
+                row.NextHop.Ipv4.sin_addr.S_un.S_addr =
+                    u32::from_ne_bytes(gateway_ip.octets());
+                row.Metric = 0;
+                let rc = CreateIpForwardEntry2(&row);
+                // 0 = NO_ERROR, 5010 = ERROR_OBJECT_ALREADY_EXISTS
+                if rc == 0 || rc == 5010 {
+                    added_routes.push(SendableRouteRow(row));
+                }
+            }
+
+            // 4. Point WinTun adapter DNS to synthetic hijack-dns peer IP (single hidden CREATE_NO_WINDOW call)
             if ib.auto_route {
                 let _ = Command::new("netsh")
-                    .args([
-                        "interface",
-                        "ipv4",
-                        "set",
-                        "interface",
-                        &adapter_name,
-                        "metric=1",
-                    ])
-                    .output();
-                let _ = Command::new("netsh")
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args([
                         "interface",
                         "ipv4",
@@ -1407,27 +1450,6 @@ mod platform {
                         "validate=no",
                     ])
                     .output();
-            }
-            let mut added_routes = Vec::new();
-            for net in &routes {
-                let cidr = net.to_string();
-                let ok = Command::new("netsh")
-                    .args([
-                        "interface",
-                        "ipv4",
-                        "add",
-                        "route",
-                        &cidr,
-                        &adapter_name,
-                        &gateway_ip.to_string(),
-                        "metric=1",
-                    ])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if ok {
-                    added_routes.push(cidr);
-                }
             }
 
             let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1479,21 +1501,11 @@ mod platform {
                 }
             });
 
-            let clean_name = adapter_name.clone();
             let cleanup = Box::new(move || {
                 let _keep = lib;
                 stop_flag.store(true, Ordering::Release);
-                for cidr in added_routes {
-                    let _ = Command::new("netsh")
-                        .args([
-                            "interface",
-                            "ipv4",
-                            "delete",
-                            "route",
-                            &cidr,
-                            &clean_name,
-                        ])
-                        .output();
+                for r in added_routes {
+                    let _ = DeleteIpForwardEntry2(&r.0);
                 }
                 end_fn(session_usize as WintunSessionHandle);
                 close_fn(adapter_usize as WintunAdapterHandle);

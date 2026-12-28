@@ -237,33 +237,30 @@ fn bind_socket_to_interface(
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::NetworkManagement::IpHelper::if_nametoindex;
         use windows_sys::Win32::Networking::WinSock::{
             setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF,
         };
         if let Some(iface) = bind_interface.filter(|s| !s.trim().is_empty()) {
-            if let Ok(cstr) = std::ffi::CString::new(iface.trim()) {
+            let idx = resolve_windows_interface_index(iface.trim());
+            if idx != 0 {
                 unsafe {
-                    let idx = if_nametoindex(cstr.as_ptr() as *const u8);
-                    if idx != 0 {
-                        if ipv4 {
-                            let be_idx = idx.to_be();
-                            let _ = setsockopt(
-                                sock.as_raw_socket() as usize,
-                                IPPROTO_IP,
-                                IP_UNICAST_IF,
-                                &be_idx as *const _ as *const u8,
-                                4,
-                            );
-                        } else {
-                            let _ = setsockopt(
-                                sock.as_raw_socket() as usize,
-                                IPPROTO_IPV6,
-                                IPV6_UNICAST_IF,
-                                &idx as *const _ as *const u8,
-                                4,
-                            );
-                        }
+                    if ipv4 {
+                        let be_idx = idx.to_be();
+                        let _ = setsockopt(
+                            sock.as_raw_socket() as usize,
+                            IPPROTO_IP,
+                            IP_UNICAST_IF,
+                            &be_idx as *const _ as *const u8,
+                            4,
+                        );
+                    } else {
+                        let _ = setsockopt(
+                            sock.as_raw_socket() as usize,
+                            IPPROTO_IPV6,
+                            IPV6_UNICAST_IF,
+                            &idx as *const _ as *const u8,
+                            4,
+                        );
                     }
                 }
             }
@@ -279,6 +276,42 @@ fn bind_socket_to_interface(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_interface_index(iface: &str) -> u32 {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        if_nametoindex, ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let clean = iface.trim();
+    if clean.is_empty() {
+        return 0;
+    }
+
+    // 1. Primary path: Windows friendly adapter alias (e.g. "WLAN", "以太网", "Ethernet", "WLAN 2")
+    let wide: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut luid: NET_LUID_LH = std::mem::zeroed();
+        if ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) == 0 {
+            let mut idx = 0u32;
+            if ConvertInterfaceLuidToIndex(&luid, &mut idx) == 0 && idx != 0 {
+                return idx;
+            }
+        }
+    }
+
+    // 2. Fallback: ANSI NDIS interface name (e.g. "wireless_32768", "ethernet_32768")
+    if let Ok(cstr) = std::ffi::CString::new(clean) {
+        let idx = unsafe { if_nametoindex(cstr.as_ptr() as *const u8) };
+        if idx != 0 {
+            return idx;
+        }
+    }
+
+    // 3. Fallback: explicit numeric interface index string
+    clean.parse::<u32>().unwrap_or(0)
 }
 
 pub struct DirectUdpSession {

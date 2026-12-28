@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -75,14 +74,21 @@ impl ProcessMapper {
 }
 
 pub fn build_process_info_from_path(pid: u32, raw_path: &str) -> ProcessInfo {
-    let canonical = std::fs::canonicalize(raw_path)
+    let raw_canonical = std::fs::canonicalize(raw_path)
         .ok()
         .and_then(|p| p.to_str().map(|s| s.to_string()))
         .unwrap_or_else(|| raw_path.to_string());
+    let canonical = if let Some(unc) = raw_canonical.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw_canonical.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw_canonical
+    };
 
-    let process_name = Path::new(&canonical)
-        .file_name()
-        .and_then(|s| s.to_str())
+    let process_name = canonical
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
         .unwrap_or("")
         .to_string();
 
@@ -386,5 +392,22 @@ mod tests {
         } else if cfg!(any(target_os = "macos", target_os = "windows")) {
             panic!("expected own TCP socket PID resolved on macOS/Windows");
         }
+    }
+
+    #[test]
+    fn strips_windows_verbatim_and_unc_prefixes() {
+        let info = build_process_info_from_path(
+            42,
+            r"\\?\C:\Users\Alice\AppData\Local\Programs\Claude\Claude.exe",
+        );
+        assert_eq!(
+            info.exec_path,
+            r"C:\Users\Alice\AppData\Local\Programs\Claude\Claude.exe"
+        );
+        assert_eq!(info.process_name, "Claude.exe");
+
+        let unc = build_process_info_from_path(43, r"\\?\UNC\fileserver\share\tool.exe");
+        assert_eq!(unc.exec_path, r"\\fileserver\share\tool.exe");
+        assert_eq!(unc.process_name, "tool.exe");
     }
 }
