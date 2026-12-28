@@ -9,7 +9,7 @@ use aes_gcm::{Aes128Gcm, Nonce as AesNonce};
 use anyhow::{Context, Result};
 use hkdf::Hkdf;
 use ipnet::IpNet;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tb_config::{KernelConfig, RouteRuleConfig};
@@ -77,6 +77,7 @@ struct CompiledRouteRule {
 
 pub struct Router {
     rules: Vec<CompiledRouteRule>,
+    has_protocol_cond: bool,
     final_outbound: String,
     pub rule_sets: Arc<HashMap<String, Arc<CompiledRuleSet>>>,
     pub dns: Arc<DnsEngine>,
@@ -125,13 +126,13 @@ impl Router {
                 .domain_regex
                 .as_slice()
                 .iter()
-                .filter_map(|s| Regex::new(s).ok())
+                .filter_map(|s| RegexBuilder::new(s).dfa_size_limit(128 * 1024).build().ok())
                 .collect();
             let proc_regexes = r
                 .process_path_regex
                 .as_slice()
                 .iter()
-                .filter_map(|s| Regex::new(s).ok())
+                .filter_map(|s| RegexBuilder::new(s).dfa_size_limit(128 * 1024).build().ok())
                 .collect();
             let ip_cidrs = r
                 .ip_cidr
@@ -157,13 +158,108 @@ impl Router {
             });
         }
 
+        let has_protocol_cond = rules.iter().any(|r| !r.raw.protocol.is_empty());
+
         Ok(Arc::new(Self {
             rules,
+            has_protocol_cond,
             final_outbound,
             rule_sets,
             dns,
             outbounds,
         }))
+    }
+
+    pub fn has_protocol_rules(&self) -> bool {
+        self.has_protocol_cond
+    }
+
+    /// Synchronous zero-alloc pre-check on an incoming TUN TCP SYN packet: returns true if the
+    /// packet is guaranteed to hit a `reject` / `block` rule before any async `resolve` or process rule.
+    pub fn is_syn_fast_rejected(
+        &self,
+        inbound_tag: &str,
+        src_ip: IpAddr,
+        src_port: u16,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> bool {
+        let mut ctx = RouteContext {
+            inbound_tag: inbound_tag.to_string(),
+            network: "tcp".to_string(),
+            source_ip: Some(src_ip),
+            source_port: src_port,
+            dest_ip: Some(dst_ip),
+            dest_port: dst_port,
+            ..Default::default()
+        };
+        self.normalize_and_restore_fakeip(&mut ctx);
+        let resolved_ips: Vec<IpAddr> = ctx.dest_ip.into_iter().collect();
+
+        for rule in &self.rules {
+            let r = &rule.raw;
+            let has_proc = !r.process_name.is_empty()
+                || !r.process_path.is_empty()
+                || !rule.proc_regexes.is_empty();
+            if has_proc || !r.protocol.is_empty() {
+                // Process or sniffed-protocol rule could potentially match earlier -> cannot fast-reject without full check
+                if self.rule_could_match_l4(rule, inbound_tag, dst_port) {
+                    return false;
+                }
+                continue;
+            }
+            let action = r.action.as_deref().unwrap_or("route");
+            if action == "resolve" {
+                return false;
+            }
+            let needs_host = !r.domain.is_empty()
+                || !r.domain_suffix.is_empty()
+                || !r.domain_keyword.is_empty()
+                || !rule.domain_regexes.is_empty()
+                || !r.rule_set.is_empty();
+            if needs_host && ctx.dest_host.is_empty() && resolved_ips.is_empty() {
+                return false;
+            }
+            if self.matches_rule(rule, &ctx, &resolved_ips).is_some() {
+                match action {
+                    "sniff" => continue,
+                    "reject" => return true,
+                    "hijack-dns" => return false,
+                    _ => return r.outbound.as_deref() == Some("block"),
+                }
+            } else if needs_host && ctx.dest_host.is_empty() {
+                // Unknown raw IP might match a domain rule after TLS SNI sniffing
+                return false;
+            }
+        }
+        false
+    }
+
+    fn rule_could_match_l4(&self, rule: &CompiledRouteRule, inbound_tag: &str, dst_port: u16) -> bool {
+        let r = &rule.raw;
+        if !r.inbound.is_empty() && !r.inbound.as_slice().iter().any(|ib| ib == inbound_tag) {
+            return false;
+        }
+        if !r.network.is_empty()
+            && !r
+                .network
+                .as_slice()
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case("tcp"))
+        {
+            return false;
+        }
+        if !r.port.is_empty() || !rule.port_ranges.is_empty() {
+            let ok = r.port.as_slice().contains(&dst_port)
+                || rule
+                    .port_ranges
+                    .iter()
+                    .any(|&(lo, hi)| dst_port >= lo && dst_port <= hi);
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 
     pub async fn route(&self, ctx: &mut RouteContext) -> RouteDecision {

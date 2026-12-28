@@ -652,7 +652,7 @@ pub async fn dispatch_tcp_tunnel(
             .register(remote_stream, meta, chains, rule_summary, rule_payload);
 
     tokio::select! {
-        res = tokio::io::copy_bidirectional_with_sizes(&mut client_stream, &mut tracked_remote, 65536, 65536) => {
+        res = tokio::io::copy_bidirectional_with_sizes(&mut client_stream, &mut tracked_remote, 16384, 16384) => {
             let _ = res;
         }
         _ = cancel.cancelled() => {

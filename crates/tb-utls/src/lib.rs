@@ -3,7 +3,7 @@ pub mod vision;
 
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{anyhow, Result};
@@ -129,16 +129,56 @@ where
         return Ok(TlsConn::Utls(ustream));
     }
 
-    let cfg = build_rustls_client_config(settings);
-    let connector = TlsConnector::from(Arc::new(cfg));
+    let cfg = build_rustls_client_config_arc(settings);
+    let connector = TlsConnector::from(cfg);
     let sname = parse_server_name(&settings.server_name)?;
     let rstream = connector.connect(sname, stream).await?;
     Ok(TlsConn::Rustls(rstream))
 }
 
 #[allow(deprecated)]
+fn shared_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+}
+
+fn shared_webpki_roots() -> Arc<RootCertStore> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    Arc::clone(ROOTS.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(roots)
+    }))
+}
+
+pub fn build_rustls_client_config_arc(settings: &TlsClientSettings) -> Arc<ClientConfig> {
+    // Fast-path cached Arc<ClientConfig> for the overwhelmingly common standard cases
+    if !settings.insecure && !settings.disable_sni {
+        if settings.alpn.is_empty() {
+            static DEFAULT_NO_ALPN: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+            return Arc::clone(DEFAULT_NO_ALPN.get_or_init(|| {
+                Arc::new(build_rustls_client_config(settings))
+            }));
+        }
+        if settings.alpn.len() == 1 && settings.alpn[0] == "http/1.1" {
+            static DEFAULT_HTTP11: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+            return Arc::clone(DEFAULT_HTTP11.get_or_init(|| {
+                Arc::new(build_rustls_client_config(settings))
+            }));
+        }
+        if settings.alpn.len() == 1 && settings.alpn[0] == "h2" {
+            static DEFAULT_H2: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+            return Arc::clone(DEFAULT_H2.get_or_init(|| {
+                Arc::new(build_rustls_client_config(settings))
+            }));
+        }
+    }
+    Arc::new(build_rustls_client_config(settings))
+}
+
+#[allow(deprecated)]
 pub fn build_rustls_client_config(settings: &TlsClientSettings) -> ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = shared_ring_provider();
     let mut cfg = if settings.insecure {
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -147,12 +187,10 @@ pub fn build_rustls_client_config(settings: &TlsClientSettings) -> ClientConfig 
             .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
             .with_no_client_auth()
     } else {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_root_certificates(roots)
+            .with_root_certificates(shared_webpki_roots())
             .with_no_client_auth()
     };
     cfg.enable_sni = !settings.disable_sni;

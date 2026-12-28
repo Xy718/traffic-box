@@ -92,8 +92,8 @@ impl TunManager {
             if ib.r#type != "tun" {
                 continue;
             }
-            let (pkt_to_stack_tx, pkt_to_stack_rx) = mpsc::channel::<Vec<u8>>(4096);
-            let (pkt_to_dev_tx, pkt_to_dev_rx) = mpsc::channel::<Vec<u8>>(4096);
+            let (pkt_to_stack_tx, pkt_to_stack_rx) = mpsc::channel::<Vec<u8>>(1024);
+            let (pkt_to_dev_tx, pkt_to_dev_rx) = mpsc::channel::<Vec<u8>>(1024);
 
             let (iface_name, local_v4, mtu, dev_tasks, cleanup) =
                 platform::open_tun_device(ib, pkt_to_stack_tx, pkt_to_dev_rx)
@@ -212,13 +212,22 @@ impl Device for VirtualIpDevice {
     }
 }
 
+enum ProxyToSmol {
+    Data(Vec<u8>),
+    Eof,
+    Abort,
+}
+
 struct ActiveSmolFlow {
     handle: SocketHandle,
     bridge_tx: mpsc::Sender<Vec<u8>>,
-    bridge_rx: mpsc::Receiver<Vec<u8>>,
+    bridge_rx: mpsc::Receiver<ProxyToSmol>,
     pending_to_smol: VecDeque<u8>,
     proxy_eof: bool,
+    aborted: bool,
     client_eof_sent: bool,
+    created_at: StdInstant,
+    closing_since: Option<StdInstant>,
     last_active: StdInstant,
 }
 
@@ -315,7 +324,7 @@ pub async fn run_tun_packet_engine(
 
             // 1. Read received application bytes out of smoltcp -> forward to proxy task with natural TCP window backpressure
             while sock.can_recv() && flow.bridge_tx.capacity() > 0 {
-                let mut tmp = vec![0u8; 32768];
+                let mut tmp = vec![0u8; 16384];
                 match sock.recv_slice(&mut tmp) {
                     Ok(n) if n > 0 => {
                         tmp.truncate(n);
@@ -342,16 +351,27 @@ pub async fn run_tun_packet_engine(
                 let _ = flow.bridge_tx.try_send(Vec::new());
             }
 
-            // 2. Pull return bytes from proxy task -> write into smoltcp tx buffer
-            while flow.pending_to_smol.len() < 65536 {
+            // 2. Pull return bytes / EOF / Abort from proxy task -> write into smoltcp tx buffer
+            while !flow.aborted && !flow.proxy_eof && flow.pending_to_smol.len() < 32768 {
                 match flow.bridge_rx.try_recv() {
-                    Ok(chunk) => {
+                    Ok(ProxyToSmol::Data(chunk)) => {
                         if chunk.is_empty() {
                             flow.proxy_eof = true;
                             break;
                         }
                         flow.last_active = StdInstant::now();
                         flow.pending_to_smol.extend(chunk);
+                    }
+                    Ok(ProxyToSmol::Eof) => {
+                        flow.proxy_eof = true;
+                        break;
+                    }
+                    Ok(ProxyToSmol::Abort) => {
+                        flow.aborted = true;
+                        flow.pending_to_smol.clear();
+                        flow.pending_to_smol.shrink_to_fit();
+                        sock.abort();
+                        break;
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -361,7 +381,7 @@ pub async fn run_tun_packet_engine(
                 }
             }
 
-            if !flow.pending_to_smol.is_empty() && sock.can_send() {
+            if !flow.aborted && !flow.pending_to_smol.is_empty() && sock.can_send() {
                 let (s1, _) = flow.pending_to_smol.as_slices();
                 if let Ok(sent) = sock.send_slice(s1) {
                     if sent > 0 {
@@ -371,28 +391,64 @@ pub async fn run_tun_packet_engine(
                 }
             }
 
-            if flow.proxy_eof && flow.pending_to_smol.is_empty() {
+            if flow.pending_to_smol.is_empty() && flow.pending_to_smol.capacity() > 16384 {
+                flow.pending_to_smol.shrink_to(4096);
+            }
+
+            if !flow.aborted && flow.proxy_eof && flow.pending_to_smol.is_empty() {
                 sock.close();
+                if flow.closing_since.is_none() {
+                    flow.closing_since = Some(StdInstant::now());
+                }
             }
 
             let state = sock.state();
-            if matches!(state, SmolTcpState::Closed | SmolTcpState::TimeWait)
-                || flow.last_active.elapsed() > Duration::from_secs(300)
-            {
+            let should_reap = flow.aborted
+                || matches!(state, SmolTcpState::Closed | SmolTcpState::TimeWait)
+                || (matches!(state, SmolTcpState::Listen | SmolTcpState::SynReceived)
+                    && flow.created_at.elapsed() > Duration::from_secs(10))
+                || (flow.closing_since.is_some()
+                    && ((sock.send_queue() == 0
+                        && flow.last_active.elapsed() > Duration::from_secs(3))
+                        || flow.closing_since.unwrap().elapsed() > Duration::from_secs(10)))
+                || (matches!(
+                    state,
+                    SmolTcpState::FinWait1
+                        | SmolTcpState::FinWait2
+                        | SmolTcpState::Closing
+                        | SmolTcpState::LastAck
+                ) && flow.last_active.elapsed() > Duration::from_secs(15))
+                || flow.last_active.elapsed() > Duration::from_secs(180);
+
+            if should_reap {
+                if !matches!(state, SmolTcpState::Closed | SmolTcpState::TimeWait) {
+                    sock.abort();
+                }
                 finished_keys.push(key);
             }
         }
 
-        for k in finished_keys {
-            if let Some(removed) = tcp_flows.remove(&k) {
-                sockets.remove(removed.handle);
-            }
-        }
-
-        // Poll again so newly queued outgoing segments are emitted immediately
+        // Poll BEFORE removing finished sockets so smoltcp emits any queued FIN / RST packets onto the wire!
         let _ = iface.poll(smol_now(), &mut device, &mut sockets);
         while let Some(tx_pkt) = device.tx_queue.pop_front() {
             let _ = to_dev.try_send(tx_pkt);
+        }
+
+        if !finished_keys.is_empty() {
+            for k in finished_keys {
+                if let Some(removed) = tcp_flows.remove(&k) {
+                    sockets.remove(removed.handle);
+                }
+            }
+            if tcp_flows.capacity() > 128 && tcp_flows.len() * 4 < tcp_flows.capacity() {
+                tcp_flows.shrink_to(tcp_flows.len().max(64));
+            }
+            if device.rx_queue.is_empty() && device.rx_queue.capacity() > 512 {
+                device.rx_queue.shrink_to(128);
+            }
+            if device.tx_queue.is_empty() && device.tx_queue.capacity() > 512 {
+                device.tx_queue.shrink_to(128);
+            }
         }
     }
 }
@@ -552,7 +608,7 @@ fn handle_inbound_ip_packet(
                             let nat_clean = Arc::clone(&nat);
                             tokio::spawn(async move {
                                 while let Ok(Ok((data, rsrc))) =
-                                    tokio::time::timeout(Duration::from_secs(90), s_rx.recv_from())
+                                    tokio::time::timeout(Duration::from_secs(45), s_rx.recv_from())
                                         .await
                                 {
                                     let r_ip = rsrc
@@ -592,17 +648,62 @@ fn handle_inbound_ip_packet(
 
             let mut created_listen = false;
             if is_syn_only && !tcp_flows.contains_key(&key) {
-                let rx_buf = SmolSocketBuffer::new(vec![0u8; 262144]);
-                let tx_buf = SmolSocketBuffer::new(vec![0u8; 262144]);
+                // Zero-allocation stateless RST+ACK fast-path for unconditionally rejected L3/L4/FakeIP TCP SYNs (e.g. port 853 DoT)
+                if router.is_syn_fast_rejected(
+                    inbound_tag,
+                    IpAddr::V4(src_ip),
+                    src_port,
+                    IpAddr::V4(dst_ip),
+                    dst_port,
+                ) {
+                    let syn_seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                    let rst_pkt = build_ipv4_tcp_rst_ack(
+                        dst_ip,
+                        dst_port,
+                        src_ip,
+                        src_port,
+                        syn_seq.wrapping_add(1),
+                    );
+                    let _ = to_dev.try_send(rst_pkt);
+                    return;
+                }
+
+                // Evict stale closing/idle flows if concurrent table reaches soft cap
+                if tcp_flows.len() >= 1536 {
+                    let evict_key = tcp_flows
+                        .iter()
+                        .filter(|(_, f)| {
+                            f.closing_since.is_some()
+                                || f.last_active.elapsed() > Duration::from_secs(5)
+                        })
+                        .min_by_key(|(_, f)| f.last_active)
+                        .map(|(&k, _)| k);
+                    if let Some(ek) = evict_key {
+                        if let Some(evicted) = tcp_flows.remove(&ek) {
+                            let s = sockets.get_mut::<SmolTcpSocket>(evicted.handle);
+                            s.abort();
+                            let _ = iface.poll(now, device, sockets);
+                            sockets.remove(evicted.handle);
+                        }
+                    }
+                }
+
+                // 16 KiB RX + 32 KiB TX easily saturates multi-gigabit local virtual TUN (<0.05ms RTT)
+                // while cutting per-flow smoltcp buffer footprint by >10x (48 KiB vs 512 KiB).
+                let rx_buf = SmolSocketBuffer::new(vec![0u8; 16384]);
+                let tx_buf = SmolSocketBuffer::new(vec![0u8; 32768]);
                 let mut tcp_sock = SmolTcpSocket::new(rx_buf, tx_buf);
                 tcp_sock.set_nagle_enabled(false);
                 tcp_sock.set_ack_delay(None);
+                tcp_sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
+                tcp_sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(45)));
                 let _ = tcp_sock.listen((IpAddress::Ipv4(dst_ip), dst_port));
                 let handle = sockets.add(tcp_sock);
 
-                let (to_proxy_tx, to_proxy_rx) = mpsc::channel::<Vec<u8>>(256);
-                let (from_proxy_tx, from_proxy_rx) = mpsc::channel::<Vec<u8>>(256);
+                let (to_proxy_tx, to_proxy_rx) = mpsc::channel::<Vec<u8>>(16);
+                let (from_proxy_tx, from_proxy_rx) = mpsc::channel::<ProxyToSmol>(16);
 
+                let now_std = StdInstant::now();
                 tcp_flows.insert(
                     key,
                     ActiveSmolFlow {
@@ -611,8 +712,11 @@ fn handle_inbound_ip_packet(
                         bridge_rx: from_proxy_rx,
                         pending_to_smol: VecDeque::new(),
                         proxy_eof: false,
+                        aborted: false,
                         client_eof_sent: false,
-                        last_active: StdInstant::now(),
+                        created_at: now_std,
+                        closing_since: None,
+                        last_active: now_std,
                     },
                 );
                 created_listen = true;
@@ -658,19 +762,32 @@ async fn run_tun_tcp_proxy_tunnel(
     dst_port: u16,
     proc_info: Option<tb_procmap::ProcessInfo>,
     mut rx_from_smol: mpsc::Receiver<Vec<u8>>,
-    tx_to_smol: mpsc::Sender<Vec<u8>>,
+    tx_to_smol: mpsc::Sender<ProxyToSmol>,
     waker: mpsc::Sender<()>,
     router: Arc<Router>,
     outbounds: Arc<OutboundManager>,
 ) -> Result<()> {
-    // Wait up to 80ms for initial payload chunk so we can sniff TLS SNI / HTTP Host!
+    // Wait up to 80ms for initial payload chunk so we can sniff TLS SNI / HTTP Host,
+    // UNLESS Fake-IP already mapped `dst_ip` to a known domain and no protocol rule exists!
     let mut first_chunk: Option<Vec<u8>> = None;
     let mut sniffed_proto = String::new();
     let mut sniffed_domain = String::new();
 
-    if let Ok(Some(chunk)) =
-        tokio::time::timeout(Duration::from_millis(80), rx_from_smol.recv()).await
-    {
+    let need_sniff_wait = router.has_protocol_rules()
+        || !router.dns.fakeip.is_fake_ip(IpAddr::V4(dst_ip))
+        || router.dns.fakeip.lookup_domain(IpAddr::V4(dst_ip)).is_none();
+
+    if need_sniff_wait {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(80), rx_from_smol.recv()).await
+        {
+            if let Some(sn) = sniff_tcp_payload(&chunk) {
+                sniffed_proto = sn.protocol.to_string();
+                sniffed_domain = sn.domain;
+            }
+            first_chunk = Some(chunk);
+        }
+    } else if let Ok(chunk) = rx_from_smol.try_recv() {
         if let Some(sn) = sniff_tcp_payload(&chunk) {
             sniffed_proto = sn.protocol.to_string();
             sniffed_domain = sn.domain;
@@ -694,7 +811,7 @@ async fn run_tun_tcp_proxy_tunnel(
     let (ob_tag, rule_summary, rule_payload, effective_host, resolved_ip) =
         match router.route(&mut route_ctx).await {
             RouteDecision::Reject { .. } | RouteDecision::HijackDns => {
-                let _ = tx_to_smol.send(Vec::new()).await;
+                let _ = tx_to_smol.send(ProxyToSmol::Abort).await;
                 let _ = waker.try_send(());
                 return Ok(());
             }
@@ -724,7 +841,7 @@ async fn run_tun_tcp_proxy_tunnel(
         Ok(res) => res,
         Err(e) => {
             tracing::error!("inbound/{inbound_tag}: using outbound/proxy[{ob_tag}]: {e:#}");
-            let _ = tx_to_smol.send(Vec::new()).await;
+            let _ = tx_to_smol.send(ProxyToSmol::Abort).await;
             let _ = waker.try_send(());
             return Err(e);
         }
@@ -782,15 +899,19 @@ async fn run_tun_tcp_proxy_tunnel(
     };
 
     let remote_to_client = async {
-        let mut buf = vec![0u8; 32768];
+        let mut buf = vec![0u8; 16384];
         loop {
             let n = remote_r.read(&mut buf).await?;
             if n == 0 {
-                let _ = tx_to_smol.send(Vec::new()).await;
+                let _ = tx_to_smol.send(ProxyToSmol::Eof).await;
                 let _ = waker.try_send(());
                 break;
             }
-            if tx_to_smol.send(buf[..n].to_vec()).await.is_err() {
+            if tx_to_smol
+                .send(ProxyToSmol::Data(buf[..n].to_vec()))
+                .await
+                .is_err()
+            {
                 break;
             }
             let _ = waker.try_send(());
@@ -801,12 +922,39 @@ async fn run_tun_tcp_proxy_tunnel(
     tokio::select! {
         _ = async { tokio::join!(client_to_remote, remote_to_client) } => {}
         _ = cancel.cancelled() => {
-            let _ = tx_to_smol.send(Vec::new()).await;
+            let _ = tx_to_smol.send(ProxyToSmol::Abort).await;
             let _ = waker.try_send(());
         }
     }
 
     Ok(())
+}
+
+fn build_ipv4_tcp_rst_ack(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    ack_num: u32,
+) -> Vec<u8> {
+    let mut tcp = vec![0u8; 20];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack_num.to_be_bytes());
+    tcp[12] = 5 << 4;
+    tcp[13] = 0x14; // RST | ACK
+
+    let mut pseudo = Vec::with_capacity(32);
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst_ip.octets());
+    pseudo.push(0);
+    pseudo.push(6);
+    pseudo.extend_from_slice(&(20u16).to_be_bytes());
+    pseudo.extend_from_slice(&tcp);
+    let tcsum = internet_checksum(&pseudo);
+    tcp[16..18].copy_from_slice(&tcsum.to_be_bytes());
+
+    build_ipv4_packet(src_ip, dst_ip, 6, &tcp)
 }
 
 fn build_ipv4_udp_packet(
@@ -1378,7 +1526,7 @@ mod platform {
             if adapter.is_null() {
                 bail!("WintunCreateAdapter failed (Administrator privilege required)");
             }
-            let session = start_session(adapter, 0x40_0000);
+            let session = start_session(adapter, 0x20_0000);
             if session.is_null() {
                 close_adapter(adapter);
                 bail!("WintunStartSession failed");

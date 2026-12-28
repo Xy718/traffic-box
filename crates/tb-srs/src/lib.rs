@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use flate2::read::ZlibDecoder;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use regex::Regex;
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
 
 /// Decompiled JSON representation matching `sing-box rule-set decompile`.
@@ -56,11 +56,10 @@ enum CompiledHeadlessRule {
 struct DefaultHeadlessMatcher {
     exact_domains: HashSet<String>,
     domain_suffixes: HashSet<String>,
-    ordered_domains: Vec<String>,
-    ordered_suffixes: Vec<String>,
     domain_keywords: Vec<String>,
     domain_regex_raw: Vec<String>,
-    domain_regexes: Vec<Regex>,
+    domain_regex_set: Option<RegexSet>,
+    domain_regex_fallback: Vec<Regex>,
     v4_ranges: Vec<(u32, u32)>,
     v6_ranges: Vec<(u128, u128)>,
     src_v4_ranges: Vec<(u32, u32)>,
@@ -152,9 +151,13 @@ fn flatten_decompiled(rule: &CompiledHeadlessRule, dst: &mut Vec<DecompiledHeadl
                     source_ip_cidr.push(net.to_string());
                 }
             }
+            let mut domain: Vec<String> = m.exact_domains.iter().cloned().collect();
+            domain.sort();
+            let mut domain_suffix: Vec<String> = m.domain_suffixes.iter().cloned().collect();
+            domain_suffix.sort();
             dst.push(DecompiledHeadlessRule {
-                domain: m.ordered_domains.clone(),
-                domain_suffix: m.ordered_suffixes.clone(),
+                domain,
+                domain_suffix,
                 domain_keyword: m.domain_keywords.clone(),
                 domain_regex: m.domain_regex_raw.clone(),
                 ip_cidr,
@@ -217,10 +220,16 @@ impl DefaultHeadlessMatcher {
                 }
             }
             if !hit {
-                for rx in &self.domain_regexes {
-                    if rx.is_match(host) {
+                if let Some(rx_set) = &self.domain_regex_set {
+                    if rx_set.is_match(host) {
                         hit = true;
-                        break;
+                    }
+                } else {
+                    for rx in &self.domain_regex_fallback {
+                        if rx.is_match(host) {
+                            hit = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -345,19 +354,18 @@ fn parse_headless_rule(buf: &[u8], cur: &mut usize) -> Result<CompiledHeadlessRu
                     2 => {
                         // LOUDS succinct domain trie
                         let (doms, sufs) = decode_succinct_domain_matcher(buf, cur)?;
+                        m.domain_suffixes.reserve(sufs.len());
                         for s in sufs {
                             let clean = s.trim_start_matches('.').to_ascii_lowercase();
-                            if !clean.is_empty() && m.domain_suffixes.insert(clean.clone()) {
-                                m.ordered_suffixes.push(s);
+                            if !clean.is_empty() {
+                                m.domain_suffixes.insert(clean);
                             }
                         }
+                        m.exact_domains.reserve(doms.len());
                         for d in doms {
                             let clean = d.to_ascii_lowercase();
-                            if !clean.is_empty()
-                                && !m.domain_suffixes.contains(&clean)
-                                && m.exact_domains.insert(clean.clone())
-                            {
-                                m.ordered_domains.push(clean);
+                            if !clean.is_empty() && !m.domain_suffixes.contains(&clean) {
+                                m.exact_domains.insert(clean);
                             }
                         }
                     }
@@ -371,9 +379,27 @@ fn parse_headless_rule(buf: &[u8], cur: &mut usize) -> Result<CompiledHeadlessRu
                     }
                     4 => {
                         for rx_str in read_string_list(buf, cur)? {
-                            if let Ok(rx) = Regex::new(&rx_str) {
+                            if Regex::new(&rx_str).is_ok() {
                                 m.domain_regex_raw.push(rx_str);
-                                m.domain_regexes.push(rx);
+                            }
+                        }
+                        if !m.domain_regex_raw.is_empty() {
+                            match RegexSetBuilder::new(&m.domain_regex_raw)
+                                .size_limit(8 * 1024 * 1024)
+                                .dfa_size_limit(1024 * 1024)
+                                .build()
+                            {
+                                Ok(set) => m.domain_regex_set = Some(set),
+                                Err(_) => {
+                                    for pat in &m.domain_regex_raw {
+                                        if let Ok(rx) = RegexBuilder::new(pat)
+                                            .dfa_size_limit(64 * 1024)
+                                            .build()
+                                        {
+                                            m.domain_regex_fallback.push(rx);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -484,11 +510,17 @@ fn decode_succinct_domain_matcher(buf: &[u8], cur: &mut usize) -> Result<(Vec<St
 
     let mut domains = Vec::new();
     let mut suffixes = Vec::new();
-    let mut queue: VecDeque<(usize, Vec<u8>)> = VecDeque::new();
-    queue.push_back((0, Vec::new()));
+    // Single-buffer iterative DFS over LOUDS trie (zero per-node Vec<u8> heap churn!)
+    let mut path: Vec<u8> = Vec::with_capacity(128);
+    // Stack frame: (node_id, next_child_offset, pushed_byte)
+    let mut stack: Vec<(usize, usize, bool)> = Vec::with_capacity(128);
+    stack.push((0, 0, false));
 
-    while let Some((nid, path)) = queue.pop_front() {
-        if get_bit(&leaves, nid) {
+    while let Some((nid, child_offset, _)) = stack.last_mut() {
+        let cur_nid = *nid;
+        let cur_off = *child_offset;
+
+        if cur_off == 0 && get_bit(&leaves, cur_nid) {
             if path.last() == Some(&b'\r') {
                 let mut rev = path[..path.len() - 1].to_vec();
                 rev.reverse();
@@ -508,18 +540,24 @@ fn decode_succinct_domain_matcher(buf: &[u8], cur: &mut usize) -> Result<(Vec<St
                 }
             }
         }
-        if nid < nodes.len() {
-            let (estart, ecnt) = nodes[nid];
-            for k in 0..ecnt {
-                let e = estart + k;
-                if e >= labels.len() {
-                    break;
-                }
-                let child_id = e + 1;
-                let mut child_path = Vec::with_capacity(path.len() + 1);
-                child_path.extend_from_slice(&path);
-                child_path.push(labels[e]);
-                queue.push_back((child_id, child_path));
+
+        let ecnt = if cur_nid < nodes.len() {
+            nodes[cur_nid].1
+        } else {
+            0
+        };
+        if cur_off < ecnt {
+            let estart = nodes[cur_nid].0;
+            let e = estart + cur_off;
+            *child_offset += 1;
+            if e < labels.len() {
+                path.push(labels[e]);
+                stack.push((e + 1, 0, true));
+            }
+        } else {
+            let (_, _, pushed) = stack.pop().unwrap();
+            if pushed {
+                path.pop();
             }
         }
     }

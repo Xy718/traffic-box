@@ -2,13 +2,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use tb_config::{DnsRuleConfig, DnsServerConfig, KernelConfig};
 use tb_outbound::{without_outbound_resolver, OutboundDomainResolver, OutboundManager, TargetAddr};
@@ -43,20 +44,22 @@ struct PersistedFakeIpFile {
     forward: HashMap<String, Ipv4Addr>,
 }
 
-/// Bidirectional `198.18.0.0/15` Fake-IP allocator with optional disk persistence.
+/// Bidirectional `198.18.0.0/15` Fake-IP allocator with bounded ring capacity and debounced async persistence.
 pub struct FakeIpStore {
     base_ip: u32,
     pool_size: u32,
     state: Mutex<FakeIpInner>,
     persist_path: Option<PathBuf>,
+    flush_scheduled: AtomicBool,
 }
 
 struct FakeIpInner {
     next_offset: u32,
     domain_to_ip: HashMap<String, Ipv4Addr>,
     ip_to_domain: HashMap<Ipv4Addr, String>,
-    dirty_writes: u32,
 }
+
+const MAX_ACTIVE_FAKEIP_ENTRIES: u32 = 8192;
 
 impl FakeIpStore {
     pub fn new(inet4_cidr: Option<&str>, persist_path: Option<PathBuf>) -> Arc<Self> {
@@ -65,22 +68,24 @@ impl FakeIpStore {
             .unwrap_or_else(|| "198.18.0.0/15".parse().unwrap());
         let base_ip = u32::from(net.network());
         let bcast = u32::from(net.broadcast());
-        let pool_size = bcast.saturating_sub(base_ip).saturating_sub(2).max(1024);
+        let raw_pool = bcast.saturating_sub(base_ip).saturating_sub(2).max(1024);
+        let pool_size = raw_pool.min(MAX_ACTIVE_FAKEIP_ENTRIES);
 
         let mut inner = FakeIpInner {
             next_offset: 2,
             domain_to_ip: HashMap::new(),
             ip_to_domain: HashMap::new(),
-            dirty_writes: 0,
         };
 
         if let Some(p) = &persist_path {
-            if let Ok(raw) = fs::read_to_string(p) {
+            let tb_path = p.with_extension("tb.json");
+            let read_target = if tb_path.exists() { &tb_path } else { p };
+            if let Ok(raw) = fs::read_to_string(read_target) {
                 if let Ok(saved) = serde_json::from_str::<PersistedFakeIpFile>(&raw) {
                     inner.next_offset = saved.next_offset.clamp(2, pool_size);
                     for (dom, ip) in saved.forward {
                         let ip_u32 = u32::from(ip);
-                        if ip_u32 > base_ip && ip_u32 < bcast {
+                        if ip_u32 > base_ip && ip_u32 <= base_ip + pool_size {
                             inner.ip_to_domain.insert(ip, dom.clone());
                             inner.domain_to_ip.insert(dom, ip);
                         }
@@ -94,6 +99,7 @@ impl FakeIpStore {
             pool_size,
             state: Mutex::new(inner),
             persist_path,
+            flush_scheduled: AtomicBool::new(false),
         })
     }
 
@@ -102,42 +108,58 @@ impl FakeIpStore {
             return false;
         };
         let n = u32::from(v4);
-        n >= self.base_ip && n <= self.base_ip + self.pool_size + 1
+        n >= self.base_ip && n <= self.base_ip + MAX_ACTIVE_FAKEIP_ENTRIES.max(self.pool_size) + 131_072
+            && (v4.octets()[0] == 198 && (v4.octets()[1] == 18 || v4.octets()[1] == 19))
     }
 
-    pub fn allocate(&self, domain: &str) -> Ipv4Addr {
+    pub fn allocate(self: &Arc<Self>, domain: &str) -> Ipv4Addr {
         let clean = normalize_domain(domain);
-        let mut st = self.state.lock();
-        if let Some(&existing) = st.domain_to_ip.get(&clean) {
-            return existing;
-        }
-        let offset = st.next_offset;
-        st.next_offset += 1;
-        if st.next_offset > self.pool_size {
-            st.next_offset = 2;
-        }
-        let ip = Ipv4Addr::from(self.base_ip + offset);
-        if let Some(evicted) = st.ip_to_domain.insert(ip, clean.clone()) {
-            st.domain_to_ip.remove(&evicted);
-        }
-        st.domain_to_ip.insert(clean, ip);
-        st.dirty_writes += 1;
-
-        let should_flush = st.dirty_writes == 1 || st.dirty_writes.is_multiple_of(16);
-        let snapshot = if should_flush && self.persist_path.is_some() {
-            Some(PersistedFakeIpFile {
-                next_offset: st.next_offset,
-                forward: st.domain_to_ip.clone(),
-            })
-        } else {
-            None
+        let ip = {
+            let mut st = self.state.lock();
+            if let Some(&existing) = st.domain_to_ip.get(&clean) {
+                return existing;
+            }
+            let offset = st.next_offset;
+            st.next_offset += 1;
+            if st.next_offset > self.pool_size {
+                st.next_offset = 2;
+            }
+            let ip = Ipv4Addr::from(self.base_ip + offset);
+            if let Some(evicted) = st.ip_to_domain.insert(ip, clean.clone()) {
+                st.domain_to_ip.remove(&evicted);
+            }
+            st.domain_to_ip.insert(clean, ip);
+            ip
         };
-        drop(st);
 
-        if let (Some(path), Some(data)) = (&self.persist_path, snapshot) {
-            if let Ok(json) = serde_json::to_string(&data) {
-                let json_path = path.with_extension("tb.json");
-                let _ = fs::write(json_path, json);
+        if self.persist_path.is_some()
+            && !self.flush_scheduled.swap(true, Ordering::AcqRel)
+        {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let store = Arc::clone(self);
+                handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    store.flush_scheduled.store(false, Ordering::Release);
+                    let Some(path) = &store.persist_path else {
+                        return;
+                    };
+                    let snapshot = {
+                        let st = store.state.lock();
+                        PersistedFakeIpFile {
+                            next_offset: st.next_offset,
+                            forward: st.domain_to_ip.clone(),
+                        }
+                    };
+                    let json_path = path.with_extension("tb.json");
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(json) = serde_json::to_string(&snapshot) {
+                            let _ = fs::write(json_path, json);
+                        }
+                    })
+                    .await;
+                });
+            } else {
+                self.flush_scheduled.store(false, Ordering::Release);
             }
         }
         ip
@@ -189,6 +211,9 @@ struct CachedDnsEntry {
     expires_at: Instant,
 }
 
+type DohPoolKey = (String, String, u16);
+type DohTlsStream = tb_utls::TlsConn<tb_outbound::BoxStream>;
+
 pub struct DnsEngine {
     servers: HashMap<String, CompiledDnsServer>,
     final_server: String,
@@ -199,6 +224,7 @@ pub struct DnsEngine {
     pub fakeip: Arc<FakeIpStore>,
     outbounds: Arc<OutboundManager>,
     cache: DashMap<(String, String), CachedDnsEntry>,
+    doh_pool: Mutex<HashMap<DohPoolKey, Vec<DohTlsStream>>>,
 }
 
 impl DnsEngine {
@@ -292,13 +318,13 @@ impl DnsEngine {
                 .domain_regex
                 .as_slice()
                 .iter()
-                .filter_map(|rx| Regex::new(rx).ok())
+                .filter_map(|rx| RegexBuilder::new(rx).dfa_size_limit(128 * 1024).build().ok())
                 .collect();
             let proc_regexes = r
                 .process_path_regex
                 .as_slice()
                 .iter()
-                .filter_map(|rx| Regex::new(rx).ok())
+                .filter_map(|rx| RegexBuilder::new(rx).dfa_size_limit(128 * 1024).build().ok())
                 .collect();
             rules.push(CompiledDnsRule {
                 raw: r,
@@ -318,6 +344,7 @@ impl DnsEngine {
             fakeip,
             outbounds,
             cache: DashMap::new(),
+            doh_pool: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -515,16 +542,21 @@ impl DnsEngine {
             }
         };
 
-        if !disable_cache && !ips.is_empty() {
+        if !disable_cache {
             if self.cache.len() > 2048 {
                 let now = Instant::now();
                 self.cache.retain(|_, v| v.expires_at > now);
             }
+            let ttl = if ips.is_empty() {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(120)
+            };
             self.cache.insert(
                 cache_key,
                 CachedDnsEntry {
                     ips: ips.clone(),
-                    expires_at: Instant::now() + Duration::from_secs(120),
+                    expires_at: Instant::now() + ttl,
                 },
             );
         }
@@ -539,6 +571,24 @@ impl DnsEngine {
         path: &str,
         wire: &[u8],
     ) -> Result<Vec<u8>> {
+        let pool_key = (detour_tag.to_string(), host.to_string(), port);
+        let pooled = self
+            .doh_pool
+            .lock()
+            .get_mut(&pool_key)
+            .and_then(|v| v.pop());
+
+        if let Some(mut tls) = pooled {
+            if let Ok(body) = Self::send_doh_http11_keepalive(&mut tls, host, path, wire).await {
+                let mut pool = self.doh_pool.lock();
+                let slot = pool.entry(pool_key).or_default();
+                if slot.len() < 4 {
+                    slot.push(tls);
+                }
+                return Ok(body);
+            }
+        }
+
         let target = TargetAddr::new(host, port);
         let (tcp, _) = self.outbounds.dial_tcp_with_chain(detour_tag, &target).await?;
         let tls_cfg = tb_utls::TlsClientSettings {
@@ -547,21 +597,129 @@ impl DnsEngine {
             ..Default::default()
         };
         let mut tls = tb_utls::connect_tls(tcp, &tls_cfg, false).await?;
+        let body = Self::send_doh_http11_keepalive(&mut tls, host, path, wire).await?;
+        {
+            let mut pool = self.doh_pool.lock();
+            let slot = pool.entry(pool_key).or_default();
+            if slot.len() < 4 {
+                slot.push(tls);
+            }
+        }
+        Ok(body)
+    }
+
+    async fn send_doh_http11_keepalive(
+        tls: &mut DohTlsStream,
+        host: &str,
+        path: &str,
+        wire: &[u8],
+    ) -> Result<Vec<u8>> {
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
             wire.len()
         );
-        tls.write_all(req.as_bytes()).await?;
-        tls.write_all(wire).await?;
-        tls.flush().await?;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tls.write_all(req.as_bytes()).await?;
+            tls.write_all(wire).await?;
+            tls.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .context("DoH write timeout")??;
 
-        let mut buf = Vec::with_capacity(1024);
-        tls.read_to_end(&mut buf).await?;
-        let pos = buf
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| anyhow!("invalid DoH HTTP response"))?;
-        Ok(buf[pos + 4..].to_vec())
+        let mut buf = Vec::with_capacity(512);
+        let mut tmp = [0u8; 512];
+        let hdr_end = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let n = tls.read(&mut tmp).await?;
+                if n == 0 {
+                    bail!("DoH EOF reading response headers");
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Ok(pos + 4);
+                }
+                if buf.len() > 8192 {
+                    bail!("DoH response headers oversize");
+                }
+            }
+        })
+        .await
+        .context("DoH read timeout")??;
+
+        let hdr_text = String::from_utf8_lossy(&buf[..hdr_end]);
+        let mut content_len: Option<usize> = None;
+        let mut is_chunked = false;
+        for line in hdr_text.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse::<usize>().ok();
+                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+
+        let mut body = buf[hdr_end..].to_vec();
+        if let Some(clen) = content_len {
+            if clen > 65535 {
+                bail!("DoH body too large: {clen}");
+            }
+            if body.len() < clen {
+                let rem = clen - body.len();
+                let mut rest = vec![0u8; rem];
+                tokio::time::timeout(Duration::from_secs(4), tls.read_exact(&mut rest))
+                    .await
+                    .context("DoH body timeout")??;
+                body.extend_from_slice(&rest);
+            } else {
+                body.truncate(clen);
+            }
+            return Ok(body);
+        }
+
+        if is_chunked {
+            // Decode minimal HTTP/1.1 chunked DNS payload
+            let mut raw = body;
+            let mut out = Vec::with_capacity(256);
+            loop {
+                while !raw.windows(2).any(|w| w == b"\r\n") {
+                    let n = tokio::time::timeout(Duration::from_secs(4), tls.read(&mut tmp)).await??;
+                    if n == 0 {
+                        bail!("DoH EOF in chunk size");
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let crlf = raw.windows(2).position(|w| w == b"\r\n").unwrap();
+                let size_hex = std::str::from_utf8(&raw[..crlf])
+                    .unwrap_or("0")
+                    .split(';')
+                    .next()
+                    .unwrap_or("0")
+                    .trim();
+                let csize = usize::from_str_radix(size_hex, 16).unwrap_or(0);
+                raw.drain(..crlf + 2);
+                while raw.len() < csize + 2 {
+                    let n = tokio::time::timeout(Duration::from_secs(4), tls.read(&mut tmp)).await??;
+                    if n == 0 {
+                        bail!("DoH EOF in chunk body");
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                if csize == 0 {
+                    break;
+                }
+                out.extend_from_slice(&raw[..csize]);
+                raw.drain(..csize + 2);
+            }
+            return Ok(out);
+        }
+
+        // Fallback when neither Content-Length nor chunked is present
+        tls.read_to_end(&mut body).await?;
+        Ok(body)
     }
 
     fn matches_dns_rule(

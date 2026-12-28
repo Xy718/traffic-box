@@ -380,8 +380,8 @@ impl UdpRelaySession for DirectUdpSession {
 
     async fn recv_from(&self) -> Result<(Vec<u8>, TargetAddr)> {
         if let Some(lo) = &self.lo_sock {
-            let mut buf_main = vec![0u8; 65535];
-            let mut buf_lo = vec![0u8; 65535];
+            let mut buf_main = vec![0u8; 8192];
+            let mut buf_lo = vec![0u8; 8192];
             tokio::select! {
                 res = self.sock.recv_from(&mut buf_main) => {
                     let (n, src) = res?;
@@ -395,7 +395,7 @@ impl UdpRelaySession for DirectUdpSession {
                 }
             }
         } else {
-            let mut buf = vec![0u8; 65535];
+            let mut buf = vec![0u8; 8192];
             let (n, src) = self.sock.recv_from(&mut buf).await?;
             buf.truncate(n);
             Ok((buf, TargetAddr::from_socket_addr(src)))

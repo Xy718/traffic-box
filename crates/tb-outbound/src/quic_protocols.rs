@@ -3,7 +3,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -155,15 +155,15 @@ impl AsyncUdpSocket for HoppingSalamanderSocket {
                 Poll::Ready(Ok(())) => {}
             }
 
-            let mut tmp = [0u8; 65535];
-            match self.sock.try_recv_from(&mut tmp) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Poll::Ready(Err(e)),
-                Ok((n, mut src)) => {
-                    if !self.hop_ports.is_empty() && src.ip() == self.primary_peer.ip() {
-                        src = self.primary_peer;
-                    }
-                    if let Some(psk) = &self.salamander_psk {
+            if let Some(psk) = &self.salamander_psk {
+                let mut tmp = [0u8; 4096];
+                match self.sock.try_recv_from(&mut tmp) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Poll::Ready(Err(e)),
+                    Ok((n, mut src)) => {
+                        if !self.hop_ports.is_empty() && src.ip() == self.primary_peer.ip() {
+                            src = self.primary_peer;
+                        }
                         if n <= 8 {
                             continue;
                         }
@@ -180,13 +180,20 @@ impl AsyncUdpSocket for HoppingSalamanderSocket {
                             dst_ip: None,
                         };
                         return Poll::Ready(Ok(1));
-                    } else {
-                        let plen = n.min(bufs[0].len());
-                        bufs[0][..plen].copy_from_slice(&tmp[..plen]);
+                    }
+                }
+            } else {
+                match self.sock.try_recv_from(&mut bufs[0]) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Poll::Ready(Err(e)),
+                    Ok((n, mut src)) => {
+                        if !self.hop_ports.is_empty() && src.ip() == self.primary_peer.ip() {
+                            src = self.primary_peer;
+                        }
                         meta[0] = RecvMeta {
                             addr: src,
-                            len: plen,
-                            stride: plen,
+                            len: n,
+                            stride: n,
                             ecn: None,
                             dst_ip: None,
                         };
@@ -268,6 +275,7 @@ struct Hy2ActiveConn {
     _endpoint: Endpoint,
     quic_conn: QuinnConnection,
     udp_sessions: Hy2UdpSessions,
+    active_streams: AtomicUsize,
     next_udp_sid: AtomicU32,
     next_pkt_id: std::sync::atomic::AtomicU16,
 }
@@ -288,9 +296,10 @@ impl Hysteria2Client {
 
     async fn get_or_connect(&self) -> Result<Arc<Hy2ActiveConn>> {
         let mut guard = self.conn_slot.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if existing.quic_conn.close_reason().is_none() {
-                return Ok(Arc::clone(existing));
+        if let Some(prev) = guard.take() {
+            if prev.quic_conn.close_reason().is_none() {
+                *guard = Some(Arc::clone(&prev));
+                return Ok(prev);
             }
         }
         let fresh = self.dial_new_quic().await?;
@@ -327,13 +336,13 @@ impl Hysteria2Client {
         let mut client_cfg = QuinnClientConfig::new(Arc::new(quic_crypto));
 
         let mut transport = QuinnTransportConfig::default();
-        transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
-        transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
-        transport.receive_window(quinn::VarInt::from_u32(64 * 1024 * 1024));
-        transport.send_window(64 * 1024 * 1024);
-        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        transport.max_idle_timeout(Some(Duration::from_secs(35).try_into().unwrap()));
+        transport.keep_alive_interval(Some(Duration::from_secs(15)));
+        transport.stream_receive_window(quinn::VarInt::from_u32(2 * 1024 * 1024));
+        transport.receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
+        transport.send_window(8 * 1024 * 1024);
+        transport.datagram_receive_buffer_size(Some(512 * 1024));
+        transport.datagram_send_buffer_size(512 * 1024);
         client_cfg.transport_config(Arc::new(transport));
 
         let eff_iface = if peer_addr.ip().is_loopback() {
@@ -397,15 +406,49 @@ impl Hysteria2Client {
             _endpoint: endpoint,
             quic_conn: quic_conn.clone(),
             udp_sessions: SyncMutex::new(HashMap::new()),
+            active_streams: AtomicUsize::new(0),
             next_udp_sid: AtomicU32::new(1),
             next_pkt_id: std::sync::atomic::AtomicU16::new(1),
         });
 
-        // Spawn QUIC Datagram receiver loop for Hysteria2 UDP
-        let active_rx = Arc::clone(&active);
+        // Active-stream-aware keep-alive & idle reaper: keeps active node warm while any TCP/UDP stream
+        // is open, and cleanly closes unselected URLTest QUIC connections after ~20s of zero streams!
+        let weak_ka = Arc::downgrade(&active);
+        let ka_conn = quic_conn.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            interval.tick().await;
+            let mut idle_ticks = 0u32;
+            loop {
+                interval.tick().await;
+                if ka_conn.close_reason().is_some() {
+                    break;
+                }
+                let Some(act) = weak_ka.upgrade() else {
+                    ka_conn.close(0u32.into(), b"dropped");
+                    break;
+                };
+                if act.active_streams.load(Ordering::Relaxed) > 0 {
+                    idle_ticks = 0;
+                } else {
+                    idle_ticks += 1;
+                    if idle_ticks >= 2 {
+                        ka_conn.close(0u32.into(), b"idle");
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Spawn QUIC Datagram receiver loop for Hysteria2 UDP (using Weak to avoid reference cycles)
+        let weak_rx = Arc::downgrade(&active);
+        let dgram_conn = quic_conn;
         tokio::spawn(async move {
             let mut frags: Hy2UdpFragMap = HashMap::new();
-            while let Ok(dgram) = active_rx.quic_conn.read_datagram().await {
+            while let Ok(dgram) = dgram_conn.read_datagram().await {
+                let Some(active_rx) = weak_rx.upgrade() else {
+                    break;
+                };
                 if dgram.len() < 9 {
                     continue;
                 }
@@ -490,9 +533,11 @@ impl Hysteria2Client {
             .await
             .context("write Hysteria2 TCPRequest")?;
 
+        active.active_streams.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(Hy2TcpStream {
             send,
             recv,
+            _active: active,
             resp_checked: false,
             resp_buf: BytesMut::new(),
             app_in: BytesMut::new(),
@@ -504,6 +549,7 @@ impl Hysteria2Client {
         let sid = active.next_udp_sid.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         active.udp_sessions.lock().insert(sid, tx);
+        active.active_streams.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(Hy2UdpSession {
             sid,
             active,
@@ -515,9 +561,16 @@ impl Hysteria2Client {
 struct Hy2TcpStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    _active: Arc<Hy2ActiveConn>,
     resp_checked: bool,
     resp_buf: BytesMut,
     app_in: BytesMut,
+}
+
+impl Drop for Hy2TcpStream {
+    fn drop(&mut self) {
+        self._active.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Hy2TcpStream {
@@ -625,6 +678,7 @@ struct Hy2UdpSession {
 impl Drop for Hy2UdpSession {
     fn drop(&mut self) {
         self.active.udp_sessions.lock().remove(&self.sid);
+        self.active.active_streams.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1043,6 +1097,7 @@ struct TuicActiveConn {
     quic_conn: QuinnConnection,
     udp_quic_stream_mode: bool,
     udp_sessions: TuicUdpSessions,
+    active_streams: AtomicUsize,
     next_assoc_id: AtomicU16,
     next_pkt_id: AtomicU16,
 }
@@ -1066,9 +1121,10 @@ impl TuicV5Client {
 
     async fn get_or_connect(&self) -> Result<Arc<TuicActiveConn>> {
         let mut guard = self.conn_slot.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if existing.quic_conn.close_reason().is_none() {
-                return Ok(Arc::clone(existing));
+        if let Some(prev) = guard.take() {
+            if prev.quic_conn.close_reason().is_none() {
+                *guard = Some(Arc::clone(&prev));
+                return Ok(prev);
             }
         }
         let fresh = self.dial_new_quic().await?;
@@ -1105,13 +1161,13 @@ impl TuicV5Client {
         let mut client_cfg = QuinnClientConfig::new(Arc::new(quic_crypto));
 
         let mut transport = QuinnTransportConfig::default();
-        transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
-        transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
-        transport.receive_window(quinn::VarInt::from_u32(64 * 1024 * 1024));
-        transport.send_window(64 * 1024 * 1024);
-        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        transport.max_idle_timeout(Some(Duration::from_secs(35).try_into().unwrap()));
+        transport.keep_alive_interval(Some(Duration::from_secs(15)));
+        transport.stream_receive_window(quinn::VarInt::from_u32(2 * 1024 * 1024));
+        transport.receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
+        transport.send_window(8 * 1024 * 1024);
+        transport.datagram_receive_buffer_size(Some(512 * 1024));
+        transport.datagram_send_buffer_size(512 * 1024);
         client_cfg.transport_config(Arc::new(transport));
 
         let eff_iface = if peer_addr.ip().is_loopback() {
@@ -1179,42 +1235,68 @@ impl TuicV5Client {
             quic_conn: quic_conn.clone(),
             udp_quic_stream_mode,
             udp_sessions: SyncMutex::new(HashMap::new()),
+            active_streams: AtomicUsize::new(0),
             next_assoc_id: AtomicU16::new(1),
             next_pkt_id: AtomicU16::new(1),
         });
 
-        // Background TUIC Heartbeat sender
+        // Active-stream-aware TUIC Heartbeat sender & idle reaper
+        let weak_hb = Arc::downgrade(&active);
         let hb_conn = quic_conn.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(10));
             interval.tick().await;
+            let mut idle_ticks = 0u32;
             loop {
                 interval.tick().await;
-                if hb_conn
-                    .send_datagram(Bytes::from_static(&[TUIC_VERSION, TUIC_CMD_HEARTBEAT]))
-                    .is_err()
-                {
+                if hb_conn.close_reason().is_some() {
                     break;
+                }
+                let Some(act) = weak_hb.upgrade() else {
+                    hb_conn.close(0u32.into(), b"dropped");
+                    break;
+                };
+                if act.active_streams.load(Ordering::Relaxed) > 0 {
+                    idle_ticks = 0;
+                    if hb_conn
+                        .send_datagram(Bytes::from_static(&[TUIC_VERSION, TUIC_CMD_HEARTBEAT]))
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    idle_ticks += 1;
+                    if idle_ticks >= 2 {
+                        hb_conn.close(0u32.into(), b"idle");
+                        break;
+                    }
                 }
             }
         });
 
-        // Background QUIC Datagram UDP reader
-        let active_dgram = Arc::clone(&active);
+        // Background QUIC Datagram UDP reader (Weak to prevent reference cycles)
+        let weak_dgram = Arc::downgrade(&active);
+        let dgram_conn = quic_conn.clone();
         tokio::spawn(async move {
-            while let Ok(dgram) = active_dgram.quic_conn.read_datagram().await {
+            while let Ok(dgram) = dgram_conn.read_datagram().await {
+                let Some(active_dgram) = weak_dgram.upgrade() else {
+                    break;
+                };
                 dispatch_tuic_udp_packet(&active_dgram, &dgram);
             }
         });
 
         // Background QUIC Uni-Stream UDP reader (when server sends `quic` UDP mode)
-        let active_uni = Arc::clone(&active);
+        let weak_uni = Arc::downgrade(&active);
+        let uni_conn = quic_conn;
         tokio::spawn(async move {
-            while let Ok(mut uni) = active_uni.quic_conn.accept_uni().await {
-                let act = Arc::clone(&active_uni);
+            while let Ok(mut uni) = uni_conn.accept_uni().await {
+                let weak_inner = weak_uni.clone();
                 tokio::spawn(async move {
                     if let Ok(buf) = uni.read_to_end(65536).await {
-                        dispatch_tuic_udp_packet(&act, &buf);
+                        if let Some(act) = weak_inner.upgrade() {
+                            dispatch_tuic_udp_packet(&act, &buf);
+                        }
                     }
                 });
             }
@@ -1236,9 +1318,11 @@ impl TuicV5Client {
         hdr.push(TUIC_CMD_CONNECT);
         target.encode_tuic(&mut hdr)?;
 
+        active.active_streams.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(TuicTcpStream {
             send,
             recv,
+            _active: active,
             pending_hdr: Some(hdr),
             write_buf: BytesMut::new(),
         }))
@@ -1249,6 +1333,7 @@ impl TuicV5Client {
         let assoc_id = active.next_assoc_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         active.udp_sessions.lock().insert(assoc_id, tx);
+        active.active_streams.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(TuicUdpSession {
             assoc_id,
             active,
@@ -1282,8 +1367,15 @@ fn dispatch_tuic_udp_packet(active: &TuicActiveConn, buf: &[u8]) {
 struct TuicTcpStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    _active: Arc<TuicActiveConn>,
     pending_hdr: Option<Vec<u8>>,
     write_buf: BytesMut,
+}
+
+impl Drop for TuicTcpStream {
+    fn drop(&mut self) {
+        self._active.active_streams.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl AsyncRead for TuicTcpStream {
@@ -1389,6 +1481,7 @@ struct TuicUdpSession {
 impl Drop for TuicUdpSession {
     fn drop(&mut self) {
         self.active.udp_sessions.lock().remove(&self.assoc_id);
+        self.active.active_streams.fetch_sub(1, Ordering::Relaxed);
         let conn = self.active.quic_conn.clone();
         let aid = self.assoc_id;
         tokio::spawn(async move {
