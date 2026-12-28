@@ -1527,7 +1527,10 @@ mod platform {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use tb_dns::{build_dns_query, parse_dns_answer_ips, DnsEngine, QTYPE_A};
+    use tb_dns::{
+        build_dns_query, parse_dns_answer_ips, DnsEngine, QTYPE_A, QTYPE_AAAA, QTYPE_HTTPS,
+        QTYPE_SVCB,
+    };
     use tokio::net::{TcpListener, UdpSocket};
 
     #[test]
@@ -1815,6 +1818,13 @@ mod tests {
                 ],
                 "rules": [
                     {
+                        "action": "predefined",
+                        "inbound": ["tun-test"],
+                        "query_type": ["HTTPS", "SVCB"],
+                        "rcode": "NOERROR"
+                    },
+                    {
+                        "inbound": ["tun-test"],
                         "query_type": ["A", "AAAA"],
                         "server": "dns-fakeip"
                     }
@@ -1893,7 +1903,31 @@ mod tests {
         // Because dst_ip (127.0.0.1) was already a real non-Fake-IP, `direct-nic` reused it directly with zero DNS queries!
         assert_eq!(dns_hits.load(AtomicOrdering::Relaxed), 0);
 
-        // === Subtest B: Pure-TUN UDP:53 Fake-IP -> Raw IPv4 TCP to 198.18.x.x -> `direct-nic` resolves `.invalid` via `dns-direct` ===
+        // === Subtest B: Preceding `HTTPS/SVCB predefined NOERROR` rule must ONLY match HTTPS/SVCB and NEVER swallow `A` Fake-IP! ===
+        for (idx, blocked_qtype) in [QTYPE_HTTPS, QTYPE_SVCB, QTYPE_AAAA].into_iter().enumerate() {
+            let qwire = build_dns_query("api.intranet-only.invalid", blocked_qtype);
+            let qpkt = build_ipv4_udp_packet(
+                Ipv4Addr::new(198, 51, 100, 2),
+                52900 + idx as u16,
+                Ipv4Addr::new(198, 51, 100, 2),
+                53,
+                &qwire,
+            );
+            to_tun_tx.send(qpkt).await.unwrap();
+            let r_ip = tokio::time::timeout(Duration::from_secs(2), from_tun_rx.recv())
+                .await
+                .expect("timeout waiting for HTTPS/SVCB/AAAA DNS reply")
+                .expect("TUN closed");
+            let r_ihl = ((r_ip[0] & 0x0f) as usize) * 4;
+            let r_dns = &r_ip[r_ihl + 8..];
+            assert_eq!(r_dns[3] & 0x0f, 0, "expected NOERROR rcode");
+            let answers = parse_dns_answer_ips(r_dns, blocked_qtype).unwrap();
+            assert!(
+                answers.is_empty(),
+                "expected 0 answers for qtype {blocked_qtype}, got {answers:?}"
+            );
+        }
+
         let dns_wire = build_dns_query("api.intranet-only.invalid", QTYPE_A);
         let udp_dns_pkt = build_ipv4_udp_packet(
             Ipv4Addr::new(198, 51, 100, 2),

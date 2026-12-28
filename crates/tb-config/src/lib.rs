@@ -26,17 +26,131 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for OneOrMany<T> {
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Helper<T> {
-            One(T),
-            Many(Vec<T>),
+        struct OneOrManyVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for OneOrManyVisitor<T> {
+            type Value = OneOrMany<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("null, a single value, or an array of values")
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OneOrMany(Vec::new()))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OneOrMany(Vec::new()))
+            }
+
+            fn visit_some<D2>(self, deserializer: D2) -> std::result::Result<Self::Value, D2::Error>
+            where
+                D2: Deserializer<'de>,
+            {
+                deserializer.deserialize_any(self)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(elem) = seq.next_element::<T>()? {
+                    out.push(elem);
+                }
+                Ok(OneOrMany(out))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::BoolDeserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::I64Deserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_i128<E: serde::de::Error>(
+                self,
+                v: i128,
+            ) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::I128Deserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::U64Deserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_u128<E: serde::de::Error>(
+                self,
+                v: u128,
+            ) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::U128Deserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::F64Deserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::StrDeserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::BorrowedStrDeserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                v: String,
+            ) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::StringDeserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(
+                self,
+                v: &[u8],
+            ) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::BytesDeserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_borrowed_bytes<E: serde::de::Error>(
+                self,
+                v: &'de [u8],
+            ) -> std::result::Result<Self::Value, E> {
+                T::deserialize(serde::de::value::BorrowedBytesDeserializer::new(v))
+                    .map(|item| OneOrMany(vec![item]))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(
+                self,
+                v: Vec<u8>,
+            ) -> std::result::Result<Self::Value, E> {
+                self.visit_bytes(&v)
+            }
+
+            fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|item| OneOrMany(vec![item]))
+            }
         }
-        match Option::<Helper<T>>::deserialize(deserializer)? {
-            None => Ok(OneOrMany(Vec::new())),
-            Some(Helper::One(v)) => Ok(OneOrMany(vec![v])),
-            Some(Helper::Many(v)) => Ok(OneOrMany(v)),
-        }
+
+        deserializer.deserialize_any(OneOrManyVisitor(std::marker::PhantomData))
     }
 }
 
@@ -136,6 +250,8 @@ pub struct DnsRuleConfig {
     pub rcode: Option<String>,
     #[serde(default)]
     pub disable_cache: bool,
+    #[serde(default)]
+    pub invert: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -785,5 +901,88 @@ mod tests {
             ]
         }"#;
         KernelConfig::from_json_str(ok_cfg).expect("valid config should pass");
+    }
+
+    #[test]
+    fn one_or_many_deserializes_scalars_arrays_maps_null_and_json_values() {
+        #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+        struct ItemObj {
+            name: String,
+        }
+
+        #[derive(Debug, Default, Deserialize)]
+        struct Sample {
+            #[serde(default)]
+            strs: OneOrMany<String>,
+            #[serde(default)]
+            ports: OneOrMany<u16>,
+            #[serde(default)]
+            vals: OneOrMany<Value>,
+            #[serde(default)]
+            objs: OneOrMany<ItemObj>,
+        }
+
+        // 1. Array inputs (especially critical for `OneOrMany<serde_json::Value>` such as DNS `query_type`)
+        let arr_json = r#"{
+            "strs": ["tun-myhomeip", "in-clash"],
+            "ports": [80, 443],
+            "vals": ["HTTPS", "SVCB", 28],
+            "objs": [{"name": "a"}, {"name": "b"}]
+        }"#;
+        let s_arr: Sample = serde_json::from_str(arr_json).unwrap();
+        assert_eq!(s_arr.strs.as_slice(), &["tun-myhomeip", "in-clash"]);
+        assert_eq!(s_arr.ports.as_slice(), &[80, 443]);
+        assert_eq!(
+            s_arr.vals.as_slice(),
+            &[
+                Value::String("HTTPS".into()),
+                Value::String("SVCB".into()),
+                Value::from(28)
+            ]
+        );
+        assert_eq!(
+            s_arr.objs.as_slice(),
+            &[
+                ItemObj { name: "a".into() },
+                ItemObj { name: "b".into() }
+            ]
+        );
+
+        // Also verify `serde_json::from_value` path
+        let s_val: Sample = serde_json::from_value(serde_json::from_str(arr_json).unwrap()).unwrap();
+        assert_eq!(s_val.vals.as_slice().len(), 3);
+        assert_eq!(s_val.vals.as_slice()[0].as_str(), Some("HTTPS"));
+        assert_eq!(s_val.vals.as_slice()[1].as_str(), Some("SVCB"));
+        assert_eq!(s_val.vals.as_slice()[2].as_u64(), Some(28));
+
+        // 2. Single scalar / object inputs
+        let one_json = r#"{
+            "strs": "tun-myhomeip",
+            "ports": 53,
+            "vals": "A",
+            "objs": {"name": "single"}
+        }"#;
+        let s_one: Sample = serde_json::from_str(one_json).unwrap();
+        assert_eq!(s_one.strs.as_slice(), &["tun-myhomeip"]);
+        assert_eq!(s_one.ports.as_slice(), &[53]);
+        assert_eq!(s_one.vals.as_slice(), &[Value::String("A".into())]);
+        assert_eq!(
+            s_one.objs.as_slice(),
+            &[ItemObj {
+                name: "single".into()
+            }]
+        );
+
+        // 3. Null and empty array inputs MUST produce `is_empty() == true` even for `OneOrMany<Value>`
+        let empty_json = r#"{"strs": null, "ports": [], "vals": []}"#;
+        let s_empty: Sample = serde_json::from_str(empty_json).unwrap();
+        assert!(s_empty.strs.is_empty());
+        assert!(s_empty.ports.is_empty());
+        assert!(s_empty.vals.is_empty());
+        assert!(s_empty.objs.is_empty());
+
+        let null_val_json = r#"{"vals": null}"#;
+        let s_null_val: Sample = serde_json::from_str(null_val_json).unwrap();
+        assert!(s_null_val.vals.is_empty());
     }
 }

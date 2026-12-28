@@ -286,17 +286,7 @@ impl DnsEngine {
         for r in dns_cfg.rules {
             let mut query_types = Vec::new();
             for qt in r.query_type.as_slice() {
-                if let Some(n) = qt.as_u64() {
-                    query_types.push(n as u16);
-                } else if let Some(s) = qt.as_str() {
-                    match s.trim().to_ascii_uppercase().as_str() {
-                        "A" => query_types.push(QTYPE_A),
-                        "AAAA" => query_types.push(QTYPE_AAAA),
-                        "SVCB" => query_types.push(QTYPE_SVCB),
-                        "HTTPS" => query_types.push(QTYPE_HTTPS),
-                        _ => {}
-                    }
-                }
+                collect_dns_query_types(qt, &mut query_types);
             }
             let domain_regexes = r
                 .domain_regex
@@ -581,6 +571,21 @@ impl DnsEngine {
         qtype: u16,
         meta: &DnsQueryMeta,
     ) -> bool {
+        let hit = self.matches_dns_rule_raw(rule, domain, qtype, meta);
+        if rule.raw.invert {
+            !hit
+        } else {
+            hit
+        }
+    }
+
+    fn matches_dns_rule_raw(
+        &self,
+        rule: &CompiledDnsRule,
+        domain: &str,
+        qtype: u16,
+        meta: &DnsQueryMeta,
+    ) -> bool {
         let r = &rule.raw;
         if !r.inbound.is_empty()
             && !r
@@ -660,6 +665,57 @@ impl DnsEngine {
             }
         }
         false
+    }
+}
+
+fn collect_dns_query_types(val: &serde_json::Value, out: &mut Vec<u16>) {
+    match val {
+        serde_json::Value::Number(num) => {
+            if let Some(n) = num.as_u64() {
+                out.push((n.min(u16::MAX as u64)) as u16);
+            }
+        }
+        serde_json::Value::String(s) => {
+            let token = s.trim().to_ascii_uppercase();
+            if token.is_empty() {
+                return;
+            }
+            let code = match token.as_str() {
+                "A" => QTYPE_A,
+                "NS" => 2,
+                "CNAME" => 5,
+                "SOA" => 6,
+                "PTR" => 12,
+                "HINFO" => 13,
+                "MX" => 15,
+                "TXT" => 16,
+                "AAAA" => QTYPE_AAAA,
+                "SRV" => 33,
+                "NAPTR" => 35,
+                "OPT" => 41,
+                "DS" => 43,
+                "RRSIG" => 46,
+                "NSEC" => 47,
+                "DNSKEY" => 48,
+                "TLSA" => 52,
+                "SVCB" => QTYPE_SVCB,
+                "HTTPS" => QTYPE_HTTPS,
+                "ANY" | "*" => 255,
+                "CAA" => 257,
+                other => other
+                    .strip_prefix("TYPE")
+                    .unwrap_or(other)
+                    .parse::<u16>()
+                    .unwrap_or(u16::MAX),
+            };
+            out.push(code);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_dns_query_types(item, out);
+            }
+        }
+        _ => {}
     }
 }
 
