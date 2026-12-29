@@ -259,7 +259,7 @@ async fn run_socks5_udp_associate(
         let sessions = Arc::clone(&sessions);
         let client_addr_slot = Arc::clone(&client_udp_addr);
         async move {
-            let mut buf = vec![0u8; 65535];
+            let mut buf = vec![0u8; 16384];
             while let Ok((n, src)) = udp.recv_from(&mut buf).await {
                 if n < 8 || buf[2] != 0 {
                     continue;

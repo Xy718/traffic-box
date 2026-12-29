@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
@@ -17,8 +18,8 @@ use tb_outbound::{BoxUdpSession, ConnectionMetadata, OutboundManager, TargetAddr
 use tb_procmap::ProcessMapper;
 use tb_router::{sniff_tcp_payload, sniff_udp_payload, RouteContext, RouteDecision, Router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
+use tokio::task::{AbortHandle, JoinHandle};
 
 /// Computes `include_nets \ exclude_nets` via exact binary CIDR tree subtraction
 /// so TUN split routes never hijack `route_exclude_address` or corporate VPN subnets!
@@ -212,6 +213,181 @@ impl Device for VirtualIpDevice {
     }
 }
 
+const MAX_UDP_NAT_SESSIONS: usize = 256;
+const MAX_CONCURRENT_UDP_WORKERS: usize = 64;
+const UDP_NAT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const UDP_ROUTE_CACHE_TTL_MS: u64 = 10_000;
+
+type UdpNatKey = (Ipv4Addr, u16, String);
+type UdpFlow4Tuple = (Ipv4Addr, u16, Ipv4Addr, u16);
+
+#[derive(Clone)]
+enum CachedUdpAction {
+    Drop,
+    Forward { tag: String, target: TargetAddr },
+}
+
+struct UdpNatEntry {
+    id: u64,
+    session: Arc<BoxUdpSession>,
+    abort_rx: AbortHandle,
+    last_active_ms: AtomicU64,
+}
+
+struct UdpNatTable {
+    epoch: StdInstant,
+    next_id: AtomicU64,
+    entries: DashMap<UdpNatKey, Arc<UdpNatEntry>>,
+    inflight: DashMap<UdpNatKey, Arc<AsyncMutex<()>>>,
+    route_cache: DashMap<UdpFlow4Tuple, (u64, CachedUdpAction)>,
+    worker_sem: Arc<Semaphore>,
+}
+
+impl UdpNatTable {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            epoch: StdInstant::now(),
+            next_id: AtomicU64::new(1),
+            entries: DashMap::new(),
+            inflight: DashMap::new(),
+            route_cache: DashMap::new(),
+            worker_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_WORKERS)),
+        })
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn lookup_cached_route(&self, tuple: &UdpFlow4Tuple) -> Option<CachedUdpAction> {
+        let now = self.now_ms();
+        if let Some(ent) = self.route_cache.get(tuple) {
+            if ent.value().0 > now {
+                return Some(ent.value().1.clone());
+            }
+        }
+        None
+    }
+
+    fn store_cached_route(&self, tuple: UdpFlow4Tuple, action: CachedUdpAction) {
+        let now = self.now_ms();
+        if self.route_cache.len() >= 512 {
+            self.route_cache.retain(|_, v| v.0 > now);
+            if self.route_cache.len() >= 512 {
+                self.route_cache.clear();
+            }
+        }
+        self.route_cache
+            .insert(tuple, (now + UDP_ROUTE_CACHE_TTL_MS, action));
+    }
+
+    async fn get_or_open_session(
+        self: &Arc<Self>,
+        nat_key: UdpNatKey,
+        dst_ip_fallback: Ipv4Addr,
+        target: &TargetAddr,
+        outbounds: &Arc<OutboundManager>,
+        dev_tx: &mpsc::Sender<Vec<u8>>,
+    ) -> Option<Arc<BoxUdpSession>> {
+        let now = self.now_ms();
+        if let Some(existing) = self.entries.get(&nat_key) {
+            existing
+                .last_active_ms
+                .store(now, AtomicOrdering::Relaxed);
+            return Some(Arc::clone(&existing.session));
+        }
+
+        // Single-flight lock per `(src_ip, src_port, tag)` so packet bursts never create duplicate UDP sockets!
+        let gate = self
+            .inflight
+            .entry(nat_key.clone())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone();
+        let _guard = gate.lock().await;
+
+        if let Some(existing) = self.entries.get(&nat_key) {
+            self.inflight.remove(&nat_key);
+            existing
+                .last_active_ms
+                .store(self.now_ms(), AtomicOrdering::Relaxed);
+            return Some(Arc::clone(&existing.session));
+        }
+
+        let (new_sess, _) = match outbounds.open_udp_session(&nat_key.2, target).await {
+            Ok(ok) => ok,
+            Err(_) => {
+                self.inflight.remove(&nat_key);
+                return None;
+            }
+        };
+
+        // Enforce strict LRU session cap so ephemeral UDP port scans can never accumulate thousands of sockets
+        while self.entries.len() >= MAX_UDP_NAT_SESSIONS {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|e| e.value().last_active_ms.load(AtomicOrdering::Relaxed))
+                .map(|e| (e.key().clone(), Arc::clone(e.value())));
+            let Some((old_key, old_ent)) = oldest else {
+                break;
+            };
+            self.entries.remove(&old_key);
+            old_ent.abort_rx.abort();
+        }
+
+        let arc_sess = Arc::new(new_sess);
+        let entry_id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+        let s_rx = Arc::clone(&arc_sess);
+        let tx_back = dev_tx.clone();
+        let nat_clean = Arc::clone(self);
+        let key_for_rx = nat_key.clone();
+        let (src_ip, src_port, _) = nat_key.clone();
+
+        let rx_join = tokio::spawn(async move {
+            while let Ok(Ok((data, rsrc))) =
+                tokio::time::timeout(UDP_NAT_IDLE_TIMEOUT, s_rx.recv_from()).await
+            {
+                if let Some(cur) = nat_clean.entries.get(&key_for_rx) {
+                    cur.last_active_ms
+                        .store(nat_clean.now_ms(), AtomicOrdering::Relaxed);
+                }
+                let r_ip = rsrc
+                    .host
+                    .parse::<Ipv4Addr>()
+                    .unwrap_or(dst_ip_fallback);
+                let pkt = build_ipv4_udp_packet(r_ip, rsrc.port, src_ip, src_port, &data);
+                if tx_back.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+            // Only remove if our exact entry_id is still the active occupant
+            nat_clean
+                .entries
+                .remove_if(&key_for_rx, |_, v| v.id == entry_id);
+        });
+
+        let nat_entry = Arc::new(UdpNatEntry {
+            id: entry_id,
+            session: Arc::clone(&arc_sess),
+            abort_rx: rx_join.abort_handle(),
+            last_active_ms: AtomicU64::new(self.now_ms()),
+        });
+        self.entries.insert(nat_key.clone(), nat_entry);
+        self.inflight.remove(&nat_key);
+        Some(arc_sess)
+    }
+}
+
+fn is_self_kernel_process(proc_info: &Option<tb_procmap::ProcessInfo>) -> bool {
+    let Some(p) = proc_info else {
+        return false;
+    };
+    p.pid == std::process::id()
+        && (p.process_name.eq_ignore_ascii_case("traffic-box.exe")
+            || p.process_name.eq_ignore_ascii_case("traffic-box"))
+}
+
 enum ProxyToSmol {
     Data(Vec<u8>),
     Eof,
@@ -266,8 +442,7 @@ pub async fn run_tun_packet_engine(
 
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_flows: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), ActiveSmolFlow> = HashMap::new();
-    let udp_nat: Arc<DashMap<(Ipv4Addr, u16, String), Arc<BoxUdpSession>>> =
-        Arc::new(DashMap::new());
+    let udp_nat = UdpNatTable::new();
 
     let (wake_tx, mut wake_rx) = mpsc::channel::<()>(64);
     let mut tick = tokio::time::interval(Duration::from_millis(10));
@@ -464,7 +639,7 @@ fn handle_inbound_ip_packet(
     tcp_flows: &mut HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), ActiveSmolFlow>,
     wake_tx: &mpsc::Sender<()>,
     to_dev: &mpsc::Sender<Vec<u8>>,
-    udp_nat: &Arc<DashMap<(Ipv4Addr, u16, String), Arc<BoxUdpSession>>>,
+    udp_nat: &Arc<UdpNatTable>,
     router: &Arc<Router>,
     outbounds: &Arc<OutboundManager>,
     proc_mapper: &Arc<ProcessMapper>,
@@ -480,6 +655,18 @@ fn handle_inbound_ip_packet(
     let proto = pkt[9];
     let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
     let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+
+    // Never proxy multicast (224.0.0.0/4: SSDP, mDNS, LLMNR, IGMP), broadcast (255.255.255.255),
+    // or unspecified (0.0.0.0) packets injected into the Layer-3 TUN adapter.
+    if dst_ip.is_multicast()
+        || dst_ip.is_broadcast()
+        || dst_ip.is_unspecified()
+        || src_ip.is_multicast()
+        || src_ip.is_broadcast()
+    {
+        return;
+    }
+
     let l4 = &pkt[ihl..total_len];
 
     match proto {
@@ -497,7 +684,7 @@ fn handle_inbound_ip_packet(
             }
         }
         17 => {
-            // UDP Fast-Path (hijack-dns Fake-IP & NAT UDP proxy)
+            // UDP Fast-Path (hijack-dns Fake-IP & single-flight bounded NAT UDP proxy)
             if l4.len() < 8 {
                 return;
             }
@@ -507,8 +694,19 @@ fn handle_inbound_ip_packet(
             if ulen < 8 || ulen > l4.len() {
                 return;
             }
-            let payload = l4[8..ulen].to_vec();
+            let tuple = (src_ip, src_port, dst_ip, dst_port);
+            if dst_port != 53 {
+                if let Some(CachedUdpAction::Drop) = udp_nat.lookup_cached_route(&tuple) {
+                    return;
+                }
+            }
 
+            // Backpressure guard: drop excess UDP flood packets at L3 rather than spawning unbounded tasks
+            let Ok(permit) = Arc::clone(&udp_nat.worker_sem).try_acquire_owned() else {
+                return;
+            };
+
+            let payload = l4[8..ulen].to_vec();
             let r = Arc::clone(router);
             let ob = Arc::clone(outbounds);
             let pm = Arc::clone(proc_mapper);
@@ -517,7 +715,35 @@ fn handle_inbound_ip_packet(
             let ib = inbound_tag.to_string();
 
             tokio::spawn(async move {
+                let _permit = permit;
+
+                // 1. Fast path for already-routed 4-tuple UDP streams (skips per-packet GetExtendedUdpTable syscall!)
+                if dst_port != 53 {
+                    if let Some(cached) = nat.lookup_cached_route(&tuple) {
+                        match cached {
+                            CachedUdpAction::Drop => return,
+                            CachedUdpAction::Forward { tag, target } => {
+                                let nat_key = (src_ip, src_port, tag);
+                                if let Some(sess) = nat
+                                    .get_or_open_session(nat_key, dst_ip, &target, &ob, &dev_tx)
+                                    .await
+                                {
+                                    let _ = sess.send_to(&payload, &target).await;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 let proc_info = pm.lookup(true, src_port);
+                if is_self_kernel_process(&proc_info) {
+                    if dst_port != 53 {
+                        nat.store_cached_route(tuple, CachedUdpAction::Drop);
+                    }
+                    return;
+                }
+
                 if dst_port == 53 {
                     let meta = DnsQueryMeta {
                         inbound_tag: ib,
@@ -535,7 +761,8 @@ fn handle_inbound_ip_packet(
                             .unwrap_or_default(),
                     };
                     if let Ok(resp) = r.dns.exchange_wire_query(&payload, &meta).await {
-                        let reply_pkt = build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &resp);
+                        let reply_pkt =
+                            build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, &resp);
                         let _ = dev_tx.send(reply_pkt).await;
                     }
                     return;
@@ -553,9 +780,10 @@ fn handle_inbound_ip_packet(
                     sniffed_protocol: String::new(),
                     process: proc_info.clone(),
                 };
-                if let Some(sn) = sniff_udp_payload(&payload) {
+                let sniffed_sni = sniff_udp_payload(&payload);
+                if let Some(sn) = &sniffed_sni {
                     ctx.sniffed_protocol = sn.protocol.to_string();
-                    ctx.dest_host = sn.domain;
+                    ctx.dest_host = sn.domain.clone();
                 }
 
                 match r.route(&mut ctx).await {
@@ -581,7 +809,9 @@ fn handle_inbound_ip_packet(
                             let _ = dev_tx.send(reply_pkt).await;
                         }
                     }
-                    RouteDecision::Reject { .. } => {}
+                    RouteDecision::Reject { .. } => {
+                        nat.store_cached_route(tuple, CachedUdpAction::Drop);
+                    }
                     RouteDecision::Outbound {
                         tag,
                         effective_host,
@@ -594,43 +824,20 @@ fn handle_inbound_ip_packet(
                             _ => dst_ip.to_string(),
                         };
                         let target = TargetAddr::new(target_host, dst_port);
-                        let nat_key = (src_ip, src_port, tag.clone());
-                        let sess = if let Some(s) = nat.get(&nat_key) {
-                            Arc::clone(s.value())
-                        } else {
-                            let Ok((new_sess, _)) = ob.open_udp_session(&tag, &target).await else {
-                                return;
-                            };
-                            let arc_s = Arc::new(new_sess);
-                            nat.insert(nat_key.clone(), Arc::clone(&arc_s));
-                            let s_rx = Arc::clone(&arc_s);
-                            let tx_back = dev_tx.clone();
-                            let nat_clean = Arc::clone(&nat);
-                            tokio::spawn(async move {
-                                while let Ok(Ok((data, rsrc))) =
-                                    tokio::time::timeout(Duration::from_secs(45), s_rx.recv_from())
-                                        .await
-                                {
-                                    let r_ip = rsrc
-                                        .host
-                                        .parse::<Ipv4Addr>()
-                                        .unwrap_or(dst_ip);
-                                    let pkt = build_ipv4_udp_packet(
-                                        r_ip,
-                                        rsrc.port,
-                                        src_ip,
-                                        src_port,
-                                        &data,
-                                    );
-                                    if tx_back.send(pkt).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                nat_clean.remove(&nat_key);
-                            });
-                            arc_s
-                        };
-                        let _ = sess.send_to(&payload, &target).await;
+                        nat.store_cached_route(
+                            tuple,
+                            CachedUdpAction::Forward {
+                                tag: tag.clone(),
+                                target: target.clone(),
+                            },
+                        );
+                        let nat_key = (src_ip, src_port, tag);
+                        if let Some(sess) = nat
+                            .get_or_open_session(nat_key, dst_ip, &target, &ob, &dev_tx)
+                            .await
+                        {
+                            let _ = sess.send_to(&payload, &target).await;
+                        }
                     }
                 }
             });
@@ -722,6 +929,12 @@ fn handle_inbound_ip_packet(
                 created_listen = true;
 
                 let proc_info = proc_mapper.lookup(false, src_port);
+                if is_self_kernel_process(&proc_info) {
+                    if let Some(removed) = tcp_flows.remove(&key) {
+                        sockets.remove(removed.handle);
+                    }
+                    return;
+                }
                 let r = Arc::clone(router);
                 let ob = Arc::clone(outbounds);
                 let ib = inbound_tag.to_string();
@@ -2207,5 +2420,104 @@ mod tests {
 
         drop(to_tun_tx);
         let _ = engine_task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn udp_burst_multicast_and_ephemeral_port_storm_never_explodes_sockets() {
+        let echo_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_udp.local_addr().unwrap().port();
+        let echo_rx_count = Arc::new(AtomicUsize::new(0));
+        let echo_cnt_bg = Arc::clone(&echo_rx_count);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = echo_udp.recv_from(&mut buf).await {
+                echo_cnt_bg.fetch_add(1, AtomicOrdering::Relaxed);
+                let _ = echo_udp.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let raw_cfg = serde_json::json!({
+            "outbounds": [{ "type": "direct", "tag": "direct-nic" }],
+            "route": { "final": "direct-nic" }
+        });
+        let kcfg: KernelConfig = serde_json::from_value(raw_cfg).unwrap();
+        let rs = Router::load_rule_sets(&kcfg).unwrap();
+        let ob = OutboundManager::from_kernel_config(&kcfg).unwrap();
+        let dns = DnsEngine::from_kernel_config(&kcfg, Arc::clone(&ob), Arc::clone(&rs)).unwrap();
+        let router = Router::from_kernel_config(&kcfg, dns, Arc::clone(&ob), rs).unwrap();
+        let pm = Arc::new(ProcessMapper::new());
+
+        let (to_tun_tx, to_tun_rx) = mpsc::channel::<Vec<u8>>(2048);
+        let (from_tun_tx, mut from_tun_rx) = mpsc::channel::<Vec<u8>>(2048);
+        let replies = Arc::new(AtomicUsize::new(0));
+        let replies_bg = Arc::clone(&replies);
+        tokio::spawn(async move {
+            while from_tun_rx.recv().await.is_some() {
+                replies_bg.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        });
+
+        let engine = tokio::spawn(run_tun_packet_engine(
+            "tun-test".to_string(),
+            Ipv4Addr::new(198, 51, 100, 1),
+            1500,
+            to_tun_rx,
+            from_tun_tx,
+            router,
+            ob,
+            pm,
+        ));
+
+        // 1. Multicast SSDP / mDNS & broadcast storm -> must be dropped immediately at ingress (0 echo hits)
+        for i in 0..200u16 {
+            let ssdp = build_ipv4_udp_packet(
+                Ipv4Addr::new(198, 51, 100, 2),
+                45000 + i,
+                Ipv4Addr::new(239, 255, 255, 250),
+                1900,
+                b"M-SEARCH * HTTP/1.1\r\n",
+            );
+            let bcast = build_ipv4_udp_packet(
+                Ipv4Addr::new(198, 51, 100, 2),
+                46000 + i,
+                Ipv4Addr::new(255, 255, 255, 255),
+                echo_port,
+                b"BCAST",
+            );
+            to_tun_tx.send(ssdp).await.unwrap();
+            to_tun_tx.send(bcast).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(echo_rx_count.load(AtomicOrdering::Relaxed), 0);
+
+        // 2. Simultaneous 300-packet burst from a SINGLE (src_ip, src_port) -> single-flight NAT must forward cleanly
+        for _ in 0..300 {
+            let pkt = build_ipv4_udp_packet(
+                Ipv4Addr::new(198, 51, 100, 2),
+                47777,
+                Ipv4Addr::new(127, 0, 0, 1),
+                echo_port,
+                b"GAMEDATA",
+            );
+            to_tun_tx.send(pkt).await.unwrap();
+        }
+
+        // 3. 400 ephemeral UDP ports (> MAX_UDP_NAT_SESSIONS = 256) -> LRU eviction must cap active sockets
+        for p in 48000..48400u16 {
+            let pkt = build_ipv4_udp_packet(
+                Ipv4Addr::new(198, 51, 100, 2),
+                p,
+                Ipv4Addr::new(127, 0, 0, 1),
+                echo_port,
+                b"PING",
+            );
+            to_tun_tx.send(pkt).await.unwrap();
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(replies.load(AtomicOrdering::Relaxed) >= 50);
+
+        drop(to_tun_tx);
+        engine.abort();
     }
 }

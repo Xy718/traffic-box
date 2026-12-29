@@ -163,6 +163,14 @@ async fn dial_single_socket(
     let _ = sock.set_keepalive(true);
 
     if !addr.ip().is_loopback() {
+        if inet4_bind_address.unwrap_or("").trim().is_empty() {
+            let any_addr: SocketAddr = if addr.is_ipv4() {
+                "0.0.0.0:0".parse().unwrap()
+            } else {
+                "[::]:0".parse().unwrap()
+            };
+            let _ = sock.bind(&any_addr.into());
+        }
         bind_socket_to_interface(&sock, addr.is_ipv4(), bind_interface, inet4_bind_address)?;
     }
 
@@ -183,8 +191,7 @@ pub fn bind_udp_socket(
     let domain = if ipv4 { Domain::IPV4 } else { Domain::IPV6 };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_nonblocking(true)?;
-    bind_socket_to_interface(&sock, ipv4, bind_interface, inet4_bind_address)?;
-    if inet4_bind_address.unwrap_or("").is_empty() {
+    if inet4_bind_address.unwrap_or("").trim().is_empty() {
         let any_addr: SocketAddr = if ipv4 {
             "0.0.0.0:0".parse().unwrap()
         } else {
@@ -192,6 +199,7 @@ pub fn bind_udp_socket(
         };
         sock.bind(&any_addr.into())?;
     }
+    bind_socket_to_interface(&sock, ipv4, bind_interface, inet4_bind_address)?;
     let std_udp: std::net::UdpSocket = sock.into();
     Ok(UdpSocket::from_std(std_udp)?)
 }
@@ -238,7 +246,8 @@ fn bind_socket_to_interface(
     {
         use std::os::windows::io::AsRawSocket;
         use windows_sys::Win32::Networking::WinSock::{
-            setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF,
+            setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_MULTICAST_IF, IPV6_UNICAST_IF,
+            IP_MULTICAST_IF, IP_UNICAST_IF,
         };
         if let Some(iface) = bind_interface.filter(|s| !s.trim().is_empty()) {
             let idx = resolve_windows_interface_index(iface.trim());
@@ -253,11 +262,25 @@ fn bind_socket_to_interface(
                             &be_idx as *const _ as *const u8,
                             4,
                         );
+                        let _ = setsockopt(
+                            sock.as_raw_socket() as usize,
+                            IPPROTO_IP,
+                            IP_MULTICAST_IF,
+                            &be_idx as *const _ as *const u8,
+                            4,
+                        );
                     } else {
                         let _ = setsockopt(
                             sock.as_raw_socket() as usize,
                             IPPROTO_IPV6,
                             IPV6_UNICAST_IF,
+                            &idx as *const _ as *const u8,
+                            4,
+                        );
+                        let _ = setsockopt(
+                            sock.as_raw_socket() as usize,
+                            IPPROTO_IPV6,
+                            IPV6_MULTICAST_IF,
                             &idx as *const _ as *const u8,
                             4,
                         );
@@ -316,7 +339,8 @@ fn resolve_windows_interface_index(iface: &str) -> u32 {
 
 pub struct DirectUdpSession {
     sock: UdpSocket,
-    lo_sock: Option<UdpSocket>,
+    has_interface_bind: bool,
+    lo_sock: std::sync::OnceLock<UdpSocket>,
     resolver: Option<Weak<dyn OutboundDomainResolver>>,
 }
 
@@ -339,16 +363,12 @@ impl DirectUdpSession {
         resolver: Option<Weak<dyn OutboundDomainResolver>>,
     ) -> Result<BoxUdpSession> {
         let sock = bind_udp_socket(true, bind_interface, inet4_bind_address)?;
-        let has_bind = bind_interface.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        let has_interface_bind = bind_interface.map(|s| !s.trim().is_empty()).unwrap_or(false)
             || inet4_bind_address.map(|s| !s.trim().is_empty()).unwrap_or(false);
-        let lo_sock = if has_bind {
-            bind_udp_socket(true, None, None).ok()
-        } else {
-            None
-        };
         Ok(Box::new(Self {
             sock,
-            lo_sock,
+            has_interface_bind,
+            lo_sock: std::sync::OnceLock::new(),
             resolver,
         }))
     }
@@ -368,8 +388,13 @@ impl UdpRelaySession for DirectUdpSession {
             .into_iter()
             .find(|a| a.is_ipv4())
             .ok_or_else(|| anyhow!("no IPv4 address for UDP target {target}"))?;
-        if dst.ip().is_loopback() {
-            if let Some(lo) = &self.lo_sock {
+        if dst.ip().is_loopback() && self.has_interface_bind {
+            if self.lo_sock.get().is_none() {
+                if let Ok(s) = bind_udp_socket(true, None, None) {
+                    let _ = self.lo_sock.set(s);
+                }
+            }
+            if let Some(lo) = self.lo_sock.get() {
                 lo.send_to(payload, dst).await?;
                 return Ok(());
             }
@@ -379,9 +404,9 @@ impl UdpRelaySession for DirectUdpSession {
     }
 
     async fn recv_from(&self) -> Result<(Vec<u8>, TargetAddr)> {
-        if let Some(lo) = &self.lo_sock {
-            let mut buf_main = vec![0u8; 8192];
-            let mut buf_lo = vec![0u8; 8192];
+        if let Some(lo) = self.lo_sock.get() {
+            let mut buf_main = vec![0u8; 4096];
+            let mut buf_lo = vec![0u8; 4096];
             tokio::select! {
                 res = self.sock.recv_from(&mut buf_main) => {
                     let (n, src) = res?;
@@ -395,7 +420,7 @@ impl UdpRelaySession for DirectUdpSession {
                 }
             }
         } else {
-            let mut buf = vec![0u8; 8192];
+            let mut buf = vec![0u8; 4096];
             let (n, src) = self.sock.recv_from(&mut buf).await?;
             buf.truncate(n);
             Ok((buf, TargetAddr::from_socket_addr(src)))
