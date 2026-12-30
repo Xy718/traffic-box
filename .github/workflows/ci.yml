@@ -73,6 +73,10 @@ jobs:
           chmod +x "traffic-box-${TAG}-macos-arm64"
           sha256sum "traffic-box-${TAG}-macos-arm64" "traffic-box-${TAG}-windows-amd64.exe" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          if [[ "$(gh release view "$TAG" --json assets -q '.assets | length' 2>/dev/null || echo 0)" -ge 3 ]]; then
+            echo "Release $TAG already contains all 3 assets; preserving verified release."
+            exit 0
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "traffic-box-${TAG}-macos-arm64" "traffic-box-${TAG}-windows-amd64.exe" SHA256SUMS.txt --clobber
           else

@@ -15,11 +15,11 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Xy718/traffic-box"
-authors = ["Xy718 <zhefan.jin@nodesk.ai>"]
+authors = ["Xy718 <45084242+Xy718@users.noreply.github.com>"]
 
 [workspace.dependencies]
 anyhow = "1.0"

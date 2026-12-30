@@ -2175,7 +2175,7 @@ mod platform {
             .interface_name
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "MyHomeIP Tunnel".to_string());
+            .unwrap_or_else(|| "TrafficBox Tunnel".to_string());
 
         let exe_dir = std::env::current_exe()
             .ok()
@@ -2225,7 +2225,7 @@ mod platform {
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            let tunnel_w: Vec<u16> = "MyHomeIP"
+            let tunnel_w: Vec<u16> = adapter_name
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
@@ -2599,7 +2599,7 @@ mod tests {
         const UPLOAD_BODY_LEN: usize = 512 * 1024;
         const DOWNLOAD_LEN: usize = 512 * 1024;
 
-        let ch_prefix = build_minimal_tls_client_hello("morepilot.nodesk.example");
+        let ch_prefix = build_minimal_tls_client_hello("portal.corp.example");
         let expected_total_upload = ch_prefix.len() + UPLOAD_BODY_LEN;
 
         tokio::spawn(async move {
@@ -2716,7 +2716,7 @@ mod tests {
                     { "inbound": ["tun-test"], "port": [53], "action": "hijack-dns" },
                     { "inbound": ["tun-test"], "action": "sniff" },
                     {
-                        "domain_suffix": ["nodesk.example", "intranet-only.invalid"],
+                        "domain_suffix": ["corp.example", "intranet-only.invalid"],
                         "outbound": "direct-nic"
                     },
                     {
@@ -2755,7 +2755,7 @@ mod tests {
             proc_mapper,
         ));
 
-        // === Subtest A: Real-IP destination + TLS ClientHello SNI (`morepilot.nodesk.example`) + 512 KiB bi-directional transfer ===
+        // === Subtest A: Real-IP destination + TLS ClientHello SNI (`portal.corp.example`) + 512 KiB bi-directional transfer ===
         let mut full_upload = ch_prefix.clone();
         for i in 0..UPLOAD_BODY_LEN {
             full_upload.push(((i * 17 + 3) & 0xff) as u8);

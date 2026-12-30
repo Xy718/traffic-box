@@ -745,7 +745,7 @@ fn validate_server_port(tag: &str, server: &Option<String>, port: Option<u16>) -
     Ok(())
 }
 
-/// Standalone MyHomeIP-compatible `config.json` model for `traffic-box serve` unified mode.
+/// Standalone XyHomeIP-compatible `config.json` model for `traffic-box serve` unified mode.
 pub mod app_model {
     use super::*;
 
@@ -924,13 +924,13 @@ mod tests {
 
         // 1. Array inputs (especially critical for `OneOrMany<serde_json::Value>` such as DNS `query_type`)
         let arr_json = r#"{
-            "strs": ["tun-myhomeip", "in-clash"],
+            "strs": ["tun-xyhomeip", "in-clash"],
             "ports": [80, 443],
             "vals": ["HTTPS", "SVCB", 28],
             "objs": [{"name": "a"}, {"name": "b"}]
         }"#;
         let s_arr: Sample = serde_json::from_str(arr_json).unwrap();
-        assert_eq!(s_arr.strs.as_slice(), &["tun-myhomeip", "in-clash"]);
+        assert_eq!(s_arr.strs.as_slice(), &["tun-xyhomeip", "in-clash"]);
         assert_eq!(s_arr.ports.as_slice(), &[80, 443]);
         assert_eq!(
             s_arr.vals.as_slice(),
@@ -957,13 +957,13 @@ mod tests {
 
         // 2. Single scalar / object inputs
         let one_json = r#"{
-            "strs": "tun-myhomeip",
+            "strs": "tun-xyhomeip",
             "ports": 53,
             "vals": "A",
             "objs": {"name": "single"}
         }"#;
         let s_one: Sample = serde_json::from_str(one_json).unwrap();
-        assert_eq!(s_one.strs.as_slice(), &["tun-myhomeip"]);
+        assert_eq!(s_one.strs.as_slice(), &["tun-xyhomeip"]);
         assert_eq!(s_one.ports.as_slice(), &[53]);
         assert_eq!(s_one.vals.as_slice(), &[Value::String("A".into())]);
         assert_eq!(

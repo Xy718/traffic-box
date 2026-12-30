@@ -617,10 +617,20 @@ pub async fn dispatch_tcp_tunnel(
         _ => target.clone(),
     };
 
-    let (remote_stream, chains) = match outbounds.dial_tcp_with_chain(&ob_tag, &dial_target).await {
+    let is_delay_probe = inbound_tag == "in-delay-probe";
+    let dial_res = if is_delay_probe {
+        tb_outbound::with_silent_probe(outbounds.dial_tcp_with_chain(&ob_tag, &dial_target)).await
+    } else {
+        outbounds.dial_tcp_with_chain(&ob_tag, &dial_target).await
+    };
+    let (remote_stream, chains) = match dial_res {
         Ok(ok) => ok,
         Err(e) => {
-            tracing::error!("inbound/{inbound_tag}: using outbound/proxy[{ob_tag}]: {e:#}");
+            if is_delay_probe {
+                tracing::debug!("inbound/{inbound_tag}: using outbound/proxy[{ob_tag}]: {e:#}");
+            } else {
+                tracing::error!("inbound/{inbound_tag}: using outbound/proxy[{ob_tag}]: {e:#}");
+            }
             return Err(e);
         }
     };

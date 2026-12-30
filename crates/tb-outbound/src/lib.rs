@@ -36,6 +36,21 @@ use shadowsocks::{dial_shadowsocks_tcp, SsUdpSession};
 use trojan_anytls::{dial_trojan_tcp, AnyTlsSession, TrojanUdpSession};
 use vmess_vless::{dial_vless_tcp, dial_vmess_tcp, VlessUdpSession, VmessUdpSession};
 
+tokio::task_local! {
+    static IN_SILENT_PROBE: bool;
+}
+
+/// Runs `fut` in silent-probe mode so background `urltest` / latency sweeps still update
+/// outbound quarantine state without emitting `ERROR` log spam or triggering passive circuit-breakers.
+pub async fn with_silent_probe<F: std::future::Future>(fut: F) -> F::Output {
+    IN_SILENT_PROBE.scope(true, fut).await
+}
+
+#[inline]
+pub fn is_in_silent_probe() -> bool {
+    IN_SILENT_PROBE.try_with(|v| *v).unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelayHistoryEntry {
     pub time: String,
@@ -477,15 +492,24 @@ impl OutboundManager {
     }
 
     fn mark_failure(&self, ob: &OutboundConfig, err: &anyhow::Error) {
-        // Emit structured error line compatible with MyHomeIP's passive error circuit-breaker!
-        tracing::error!(
-            "ERROR outbound/{}[{}]: dial failed: using outbound/{}[{}]: {}",
-            ob.r#type,
-            ob.tag,
-            ob.r#type,
-            ob.tag,
-            err
-        );
+        if is_in_silent_probe() {
+            tracing::debug!(
+                "probe outbound/{}[{}]: dial failed: using outbound/{}[{}]: {err:#}",
+                ob.r#type,
+                ob.tag,
+                ob.r#type,
+                ob.tag,
+            );
+        } else {
+            // Emit structured error line compatible with XyHomeIP's passive error circuit-breaker
+            tracing::error!(
+                "outbound/{}[{}]: dial failed: using outbound/{}[{}]: {err:#}",
+                ob.r#type,
+                ob.tag,
+                ob.r#type,
+                ob.tag,
+            );
+        }
         let now = Instant::now();
         let mut rec = self
             .quarantine
@@ -830,7 +854,7 @@ impl OutboundManager {
         for (host, path) in targets {
             match tokio::time::timeout(
                 Duration::from_secs(6),
-                self.probe_single_https_keepalive(tag, host, path),
+                with_silent_probe(self.probe_single_https_keepalive(tag, host, path)),
             )
             .await
             {
@@ -838,8 +862,19 @@ impl OutboundManager {
                     self.record_delay(tag, ms);
                     return Ok(ms);
                 }
-                Ok(Err(e)) => last_err = Some(e),
-                Err(_) => last_err = Some(anyhow!("HTTPS probe timeout to {host}")),
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                    // If the proxy node itself failed TCP/handshake (now quarantined), skip redundant 2nd target dial.
+                    if self.is_quarantined(tag) {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    last_err = Some(anyhow!("HTTPS probe timeout to {host}"));
+                    if self.is_quarantined(tag) {
+                        break;
+                    }
+                }
             }
         }
         self.record_delay(tag, 0);
@@ -1031,4 +1066,74 @@ pub fn now_rfc3339() -> String {
     let year = if m <= 2 { y + 1 } else { y };
 
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct VecWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for VecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn silent_probe_suppresses_error_spam_and_real_traffic_has_single_error_prefix() {
+        let raw_cfg = serde_json::json!({
+            "outbounds": [
+                {
+                    "type": "socks",
+                    "tag": "dead-node",
+                    "server": "127.0.0.1",
+                    "server_port": 1
+                }
+            ]
+        });
+        let kcfg: KernelConfig = serde_json::from_value(raw_cfg).unwrap();
+        let mgr = OutboundManager::from_kernel_config(&kcfg).unwrap();
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || VecWriter(Arc::clone(&writer_buf)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // 1. Background HTTPS probe failure must quarantine the dead node WITHOUT emitting ERROR spam
+        let probe_res = mgr.probe_outbound_https_delay("dead-node").await;
+        assert!(probe_res.is_err());
+        assert!(mgr.is_quarantined("dead-node"));
+        let after_probe = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            !after_probe.contains("ERROR"),
+            "silent probe must not emit ERROR log lines, got: {after_probe}"
+        );
+
+        // 2. Real traffic dial failure must emit single ERROR prefix (never 'ERROR ERROR') + full chain
+        let real_res = mgr
+            .dial_tcp_with_chain("dead-node", &TargetAddr::new("example.com", 443))
+            .await;
+        assert!(real_res.is_err());
+        let after_real = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            after_real.contains("ERROR") && after_real.contains("using outbound/socks[dead-node]:"),
+            "real traffic failure must emit circuit-breaker ERROR line, got: {after_real}"
+        );
+        assert!(
+            !after_real.contains("ERROR ERROR"),
+            "must not emit duplicate 'ERROR ERROR' prefix, got: {after_real}"
+        );
+    }
 }

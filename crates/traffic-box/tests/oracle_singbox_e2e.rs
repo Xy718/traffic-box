@@ -25,7 +25,7 @@ fn locate_sing_box_oracle() -> Option<PathBuf> {
         }
     }
     let candidates = [
-        "/Applications/MyHomeIP.app/Contents/MacOS/sing-box",
+        "/Applications/XyHomeIP.app/Contents/MacOS/sing-box",
         "/opt/homebrew/bin/sing-box",
         "/usr/local/bin/sing-box",
     ];
