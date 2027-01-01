@@ -669,7 +669,61 @@ pub fn current_process_rss_bytes() -> u64 {
         0
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "ios")]
+    unsafe {
+        const TASK_VM_INFO: u32 = 22;
+        const MACH_TASK_BASIC_INFO: u32 = 20;
+        #[repr(C)]
+        struct MachTaskBasicInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            user_time: [u32; 2],
+            system_time: [u32; 2],
+            policy: i32,
+            suspend_count: i32,
+        }
+        extern "C" {
+            fn mach_task_self() -> u32;
+            fn task_info(
+                target_task: u32,
+                flavor: u32,
+                task_info_out: *mut u8,
+                task_info_outCnt: *mut u32,
+            ) -> i32;
+        }
+        // Query XNU `TASK_VM_INFO` `phys_footprint` (offset 184 bytes in 64-bit Darwin `task_vm_info_data_t`),
+        // matching iOS Jetsam's 50 MB NetworkExtension memory accounting.
+        let mut vm_buf = [0u64; 64];
+        let mut vm_cnt = ((std::mem::size_of_val(&vm_buf)) / std::mem::size_of::<u32>()) as u32;
+        if task_info(
+            mach_task_self(),
+            TASK_VM_INFO,
+            vm_buf.as_mut_ptr() as *mut u8,
+            &mut vm_cnt,
+        ) == 0
+        {
+            let footprint = vm_buf[23]; // 23 * 8 = byte offset 184 (`phys_footprint`)
+            if footprint > 0 && footprint < (16 * 1024 * 1024 * 1024) {
+                return footprint;
+            }
+        }
+        let mut info: MachTaskBasicInfo = std::mem::zeroed();
+        let mut count =
+            (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+        if task_info(
+            mach_task_self(),
+            MACH_TASK_BASIC_INFO,
+            &mut info as *mut MachTaskBasicInfo as *mut u8,
+            &mut count,
+        ) == 0
+        {
+            return info.resident_size;
+        }
+        0
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
     {
         0
     }

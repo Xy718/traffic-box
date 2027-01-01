@@ -1285,7 +1285,7 @@ fn internet_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn parse_tun_ipv4_config(ib: &InboundConfig) -> (Ipv4Net, u32, Vec<Ipv4Net>) {
+pub fn parse_tun_ipv4_config(ib: &InboundConfig) -> (Ipv4Net, u32, Vec<Ipv4Net>) {
     let cidr_str = ib
         .address
         .as_slice()

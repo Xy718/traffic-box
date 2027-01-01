@@ -210,7 +210,7 @@ fn bind_socket_to_interface(
     bind_interface: Option<&str>,
     inet4_bind_address: Option<&str>,
 ) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         use std::ffi::CString;
         use std::os::fd::AsRawFd;
